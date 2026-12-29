@@ -679,6 +679,13 @@ impl<'a> Parser<'a> {
         self.current().typ
     }
 
+    /// Diagnose a compatibility extension only in the C17 invocation.
+    pub(super) fn strict_extension(&self, pos: Position, message: &str) {
+        if self.idents.strict {
+            crate::diag::pedwarn(pos, &gettext(message));
+        }
+    }
+
     /// The interned name of the current token when it is an identifier.
     ///
     /// Keywords, typedef names and ordinary names are all identifiers to the

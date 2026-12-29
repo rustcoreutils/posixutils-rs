@@ -191,7 +191,7 @@ impl Parser<'_> {
                 _ => String::new(),
             }
         } else {
-            // C23: no message provided
+            self.strict_extension(pos, "ISO C17 requires a message in _Static_assert");
             String::new()
         };
 

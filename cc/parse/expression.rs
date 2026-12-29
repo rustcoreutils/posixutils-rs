@@ -191,8 +191,8 @@ impl<'a> Parser<'a> {
 
         let mut elements = Vec::with_capacity(DEFAULT_INIT_CAPACITY);
 
-        // Handle empty initializer list: {}
         if self.is_special(b'}') {
+            self.strict_extension(list_pos, "ISO C17 forbids empty initializer braces");
             self.advance();
             return Ok(Expr::new(ExprKind::InitList { elements }, list_pos));
         }
@@ -418,6 +418,7 @@ impl<'a> Parser<'a> {
                 })?;
                 let high = if self.is_special_token(SpecialToken::Ellipsis) {
                     let pos = self.current_pos();
+                    self.strict_extension(pos, "ISO C forbids array range designators");
                     self.advance();
                     let high_expr = self.parse_conditional_expr()?;
                     let high = self.eval_const_expr(&high_expr).ok_or_else(|| {
@@ -681,6 +682,7 @@ impl<'a> Parser<'a> {
                 // then evaluate `a` twice -- `f() ?: 0` must call `f` once.
                 let colon_pos = p.current_pos();
                 if p.is_special(b':') {
+                    p.strict_extension(colon_pos, "ISO C requires the middle operand of '?:'");
                     p.advance();
                     let else_expr =
                         p.unevaluated_if(truth == Some(true), Self::parse_conditional_expr)?;
@@ -887,6 +889,7 @@ impl<'a> Parser<'a> {
         // deliberately excludes it.
         if self.is_special_token(SpecialToken::LogicalAnd) {
             let op_pos = self.current_pos();
+            self.strict_extension(op_pos, "ISO C forbids taking the address of a label");
             self.advance();
             let name = self.expect_identifier()?;
             let label = self.resolve_label(name);
@@ -1509,17 +1512,7 @@ impl<'a> Parser<'a> {
         let Some(typ) = expr.typ else {
             return;
         };
-        if self.types.kind(typ) != TypeKind::Void
-            && self.type_name_is_incomplete(typ)
-            && !self.report_sve_use(typ, super::target_types::SveUse::Size, pos)
-        {
-            let named = self.types.format_type(typ, Some(self.idents));
-            diag::error_args(
-                pos,
-                "invalid application of 'sizeof' to incomplete type '{0}'",
-                &[&named],
-            );
-        }
+        self.check_sizeof_operand_is_complete(typ, pos);
     }
 
     /// Whether `typ` is incomplete (C17 6.2.5p1): `void`, a declared but
@@ -1539,9 +1532,13 @@ impl<'a> Parser<'a> {
     /// `sizeof (void)` is gcc's extension (it is 1); every other incomplete
     /// type-name is an error.
     fn check_sizeof_operand_is_complete(&self, typ: TypeId, pos: Position) {
-        let incomplete =
-            self.types.kind(typ) != TypeKind::Void && self.type_name_is_incomplete(typ);
-        if incomplete && !self.report_sve_use(typ, super::target_types::SveUse::Size, pos) {
+        if matches!(self.types.kind(typ), TypeKind::Void | TypeKind::Function) {
+            self.strict_extension(pos, "ISO C forbids 'sizeof' on void or function types");
+            return;
+        }
+        if self.type_name_is_incomplete(typ)
+            && !self.report_sve_use(typ, super::target_types::SveUse::Size, pos)
+        {
             crate::diag::error(
                 pos,
                 &format!(
@@ -1583,8 +1580,12 @@ impl<'a> Parser<'a> {
                 // `void`, as an extension, and so does c17. A variable length
                 // array's extents are its own size expressions, so `int[n]`
                 // is complete.
-                if self.types.kind(typ) != TypeKind::Void
-                    && self.type_name_is_incomplete(typ)
+                if matches!(self.types.kind(typ), TypeKind::Void | TypeKind::Function) {
+                    self.strict_extension(
+                        alignof_pos,
+                        "ISO C forbids '_Alignof' on void or function types",
+                    );
+                } else if self.type_name_is_incomplete(typ)
                     && !self.report_sve_use(
                         typ,
                         super::target_types::SveUse::Alignment,
@@ -1633,6 +1634,7 @@ impl<'a> Parser<'a> {
     /// implementation: the constant evaluator and the linearizer each computed
     /// this from `expr.typ` alone and so disagreed with gcc identically.
     fn alignof_expr(&mut self, expr: Expr, size_t: TypeId, pos: Position) -> Expr {
+        self.strict_extension(pos, "ISO C requires a type name in '_Alignof'");
         self.exempt_reverse_atomic_operand(&expr);
         if self.bit_field_designated(&expr).is_some() {
             diag::error(pos, &gettext("'_Alignof' applied to a bit-field"));
@@ -3053,6 +3055,7 @@ impl<'a> Parser<'a> {
         if !is_imaginary {
             return lit;
         }
+        self.strict_extension(pos, "ISO C forbids imaginary literal suffixes");
         // The real part has to be a zero of the *base's* family: `2i` is a
         // `_Complex int`, and giving its real half a `FloatLit` made the
         // constant folder carry an integer complex as two `FloatVal`s.
@@ -3156,6 +3159,7 @@ impl<'a> Parser<'a> {
                 // Strip 0x or 0X prefix
                 (&body[2..], 16)
             } else if let Some(bin_part) = body.strip_prefix("0b") {
+                self.strict_extension(pos, "ISO C17 forbids binary constants");
                 (bin_part, 2)
             } else if body.starts_with('0') && body.len() > 1 {
                 (&body[..], 8)

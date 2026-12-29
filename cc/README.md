@@ -16,6 +16,12 @@ as `linux`, `unix`, `typeof` and `asm`, and requires declarations for bare
 library calls. Pass it to both steps when compiling via `-E` and `.i`.
 Plain `c17` retains its compatibility defaults.
 
+Under `--strict`, supported extensions such as zero-length arrays,
+`sizeof(void)`, statement expressions, range designators and binary
+constants produce warnings. Add `-pedantic-errors` to reject them.
+System header warnings follow the existing suppression rules. See
+[the diagnostic tests](tests/driver/conformance.rs) for the checked cases.
+
 ## Build and inspect
 
 Run from the repository root. Native builds use the host assembler `as`

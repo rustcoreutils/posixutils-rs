@@ -295,6 +295,16 @@ mod tests {
     }
 
     #[test]
+    fn strict_diagnostics_stay_with_the_invocation() {
+        let src = "int a[0];\n";
+        assert!(!compile("strict", src, &["--strict", "-pedantic-errors"]).success);
+        assert!(compile("strict", src, &["--strict"])
+            .stderr
+            .contains("zero-size"));
+        assert!(compile("strict", src, &[]).stderr.is_empty());
+    }
+
+    #[test]
     fn produces_assembly() {
         let asm = asm_for("a", "int add(int a, int b) { return a + b; }\n", &["-O2"]);
         assert!(asm.contains("add"), "{asm}");

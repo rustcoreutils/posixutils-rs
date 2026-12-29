@@ -63,7 +63,7 @@ These fixes can proceed independently of broad source reorganization.
   target, bare builtins and contextual GNU keywords with legal identifier
   uses. In `--strict` enable trigraphs and protect ordinary identifiers.
   Keep compatibility defaults intact. Test each mode independently.
-- [ ] **B3 — Diagnostics (F3).** Audit accepted extensions against syntax
+- [x] **B3 — Diagnostics (F3).** Check the 18 [tested extensions](tests/driver/conformance.rs) against syntax
   and constraints. Diagnose at the rule that knows the violation. Under
   `--strict` warn and continue where safe, with `-pedantic-errors` to
   reject. Keep existing default diagnostics. Test stderr, location, exit

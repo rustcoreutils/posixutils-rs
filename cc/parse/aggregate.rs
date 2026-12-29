@@ -725,12 +725,19 @@ impl Parser<'_> {
     /// after its `{` to just before its `}`.
     fn parse_member_list(&mut self) -> ParseResult<Vec<StructMember>> {
         let mut members = Vec::with_capacity(DEFAULT_MEMBER_CAPACITY);
+        if self.is_special(b'}') {
+            self.strict_extension(self.current_pos(), "ISO C forbids empty structs and unions");
+        }
 
         while !self.is_special(b'}') && !self.is_eof() {
             // A stray `;` -- `int a;;` or a member list that opens with one.
             // The grammar has no empty member declaration, but gcc accepts it
             // (warning only under -pedantic), and <linux/nfc.h> has one.
             if self.is_special(b';') {
+                self.strict_extension(
+                    self.current_pos(),
+                    "ISO C forbids empty member declarations",
+                );
                 self.advance();
                 continue;
             }

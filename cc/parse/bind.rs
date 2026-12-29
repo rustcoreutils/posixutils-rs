@@ -158,6 +158,12 @@ impl Parser<'_> {
         // exactly that. Consume it before reaching the type specifier, which
         // would otherwise report a spurious "type specifier missing".
         if self.is_special(b';') {
+            if scope == DeclScope::File {
+                self.strict_extension(
+                    self.current_pos(),
+                    "ISO C forbids extra semicolons at file scope",
+                );
+            }
             self.advance();
             return nothing();
         }

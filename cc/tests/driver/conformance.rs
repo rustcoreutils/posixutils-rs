@@ -341,3 +341,77 @@ fn inventory_test_ids_resolve() {
     }
     assert!(checked > 0, "no test IDs found in the inventory");
 }
+
+#[test]
+fn strict_extension_diagnostics() {
+    let w = WorkDir::new("strict_diag");
+    let asm = w.join("bad.s");
+    for (src, text) in [
+        ("int a[0];", "zero-size"),
+        ("int a = 0b101;", "binary constants"),
+        ("int f(void){return 1i;}", "imaginary literal"),
+        ("int a;;", "extra semicolons"),
+        ("struct A {};", "empty structs"),
+        ("struct A {int a;;};", "empty member"),
+        ("int f(void){return sizeof(void);}", "'sizeof'"),
+        ("int f(void){return sizeof(f);}", "'sizeof'"),
+        ("int f(void){return ({1;});}", "statement expressions"),
+        ("int f(int i){return i ?: 1;}", "middle operand"),
+        ("int a[2] = {};", "empty initializer"),
+        ("int a[2] = {[0 ... 1]=1};", "range designators"),
+        (
+            "int f(int i){switch(i){case 1 ... 3: return 1;}return 0;}",
+            "case ranges",
+        ),
+        ("int f(void *p){goto *p;}", "computed goto"),
+        ("void f(void){here: (void)&&here;}", "address of a label"),
+        ("_Static_assert(1);", "requires a message"),
+        ("int n = _Alignof(void);", "'_Alignof'"),
+        ("int n = _Alignof(1);", "type name"),
+    ] {
+        let file = w.write("bad.c", &format!("\n{src}\n"));
+        for phase in ["-fsyntax-only", "-S"] {
+            let check = |mode: &[&str]| {
+                let mut args = mode.to_vec();
+                let (path, out) = (s(&file), s(&asm));
+                args.extend([phase, &path, "-o", &out]);
+                run_c17(&args)
+            };
+            let plain = check(&[]);
+            assert!(
+                plain.success && plain.stderr.is_empty(),
+                "{src}: {}",
+                plain.stderr
+            );
+            let warning = check(&["--strict"]);
+            assert!(
+                warning.success
+                    && warning.stderr.contains("bad.c:2:")
+                    && warning.stderr.contains("warning:")
+                    && warning.stderr.contains(text),
+                "{src}: {}",
+                warning.stderr
+            );
+            let error = check(&["--strict", "-pedantic-errors"]);
+            assert!(
+                !error.success
+                    && error.stderr.contains("bad.c:2:")
+                    && error.stderr.contains("error:")
+                    && error.stderr.contains(text),
+                "{src}: {}",
+                error.stderr
+            );
+        }
+    }
+    w.write("compat.h", "struct S { int n, a[0]; };\n");
+    let good = w.write("good.c", "#include <compat.h>\n_Static_assert(sizeof(int) > 0, \"int\");\nint a[1] = {0};\nint f(void){return (a[0] ? 1 : 0); }\n");
+    let r = run_c17(&[
+        "--strict",
+        "-pedantic-errors",
+        "-isystem",
+        &s(w.path()),
+        "-fsyntax-only",
+        &s(&good),
+    ]);
+    assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
+}

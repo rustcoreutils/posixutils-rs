@@ -113,6 +113,10 @@ a syntax or constraint violation requires a diagnostic. A warning can
 satisfy that obligation. A test demanding failure for every extension
 would encode a stronger policy. Test one violation per translation unit.
 
+**Follow-up.** The strict driver test checks the three F3 cases and
+fifteen related extensions separately, including compilation through
+assembly, diagnostic locations, promoted errors and system headers.
+
 ### F4. Successful library lookup can leave required symbols unresolved
 
 Build `posixutils-dev`'s `yacc` and run in an empty temporary directory

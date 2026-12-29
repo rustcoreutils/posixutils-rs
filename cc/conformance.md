@@ -123,7 +123,8 @@ and a legal neighbor. Do not run invalid programs as result oracles.
 | 6.4.3 | `token/` | H | `lex_pp::conformance::preprocessor_forbidden_ucn_is_reported_once` | Diagnose the forbidden universal character name once. | Include and macro origin |
 | 6.10.3 | `token/` | H | `lex_pp::conformance::preprocessor_incompatible_redefinition_is_diagnosed` | Report an incompatible macro redefinition. | Identical spellings, whitespace and system headers |
 | 6.5.2.2 | `parse/` | H | `types_decls::constraints_core_diag::diagnostics_call_arity_mismatch_is_rejected` | Diagnose an argument count mismatch with a prototype. | Variadic and old-style declaration boundaries |
-| 6.5.3.4 | `parse/expression.rs` | H | `control_flow::jumps_and_characters_diag::diagnostics_sizeof_of_an_incomplete_type_is_rejected` | Diagnose incomplete operand type. | F3. Include void in strict mode |
+| 5.1.1.3 | `parse/` | H | `driver::conformance::strict_extension_diagnostics` | Check each extension separately for default silence, strict warning, promotion and source location. | Continue auditing extensions beyond the 18 cases |
+| 6.5.3.4 | `parse/expression.rs` | H | `control_flow::jumps_and_characters_diag::diagnostics_sizeof_of_an_incomplete_type_is_rejected` | Diagnose incomplete operand type. | Check variably modified types |
 | 6.7.2.1 | `parse/`, `types.rs` | H | `types_decls::conformance_cases::types_decls_inline_diag_constraints` | Diagnose negative and excessive bit-field widths on the marked lines. | Distinguish zero-width unnamed fields |
 | 6.7.2.4, 6.7.3 | `parse/` | H | `types_decls::constraints_core_diag::diagnostics_atomic_qualifier_on_array_or_function_typedef_is_rejected` | Diagnose invalid atomic qualification. | Valid adjacent pointer forms |
 | 6.7.6.2 | `parse/declarator.rs` | H | `types_decls::constraints_core_diag::diagnostics_plain_vla_is_accepted` | Accept the valid neighboring VLA. | F3. Diagnose constant zero bounds separately |
@@ -221,7 +222,7 @@ diagnostic obligation.
 |---|---|---|---|---|---|
 | 4, 5.1.1.2 | `pipeline.rs` | H | `lex_pp::literals::c17_trigraphs_are_off_by_default` | Leave trigraphs off. | Keep --strict separate |
 | 6.10.8, 7.1.3 | `os/`, preprocessor | H | `lex_pp::std_dialect::c17_always_predefines_the_unreserved_os_macros` | Linux defines linux and unix. Darwin defines neither. | Recheck new OS targets |
-| 6.5.1 | `parse/expression.rs` | H | `exprs_ops::stmt_expr::misc_stmt_expr_mega` | GNU statement expressions execute. | F3. Require a diagnostic for the extension in strict mode |
+| 6.5.1 | `parse/expression.rs` | H | `exprs_ops::stmt_expr::misc_stmt_expr_mega` | GNU statement expressions execute. | Check evaluated local declarations |
 | 6.7.4, 6.9 | `parse/`, `ir/` | H | `driver::driver_core::driver_fgnu89_inline_flips_which_inline_emits_a_body` | Explicit GNU inline mode changes definition emission. | Verify interaction with strict mode |
 | 4, 6.10.8 | `driver/` | H | `lex_pp::std_dialect::c17_version_macro_is_c17_whatever_std_says` | Accepted standard spellings retain the C17 version. | Recheck new standard spellings |
 

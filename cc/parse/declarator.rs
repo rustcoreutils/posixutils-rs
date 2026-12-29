@@ -464,6 +464,9 @@ impl Parser<'_> {
         let expr = self.parse_assignment_expr()?;
         match self.eval_array_bound(&expr) {
             Some(n) if n >= 0 => {
+                if n == 0 {
+                    self.strict_extension(size_pos, "ISO C forbids zero-size arrays");
+                }
                 // Reject extents that cannot fit in `u64` (prevents silent
                 // truncation such as `(__int128)1 << 64 | 3`); values that fit
                 // in `u64` past `PTRDIFF_MAX` are diagnosed with exact byte

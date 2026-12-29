@@ -178,6 +178,68 @@ fn rotate(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification>
     )
 }
 
+// Model each byte with a one-hot tag. OR merges tags, so a reversed
+// sequence proves that every output bit came from exactly the right byte.
+fn byte_swap(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplification> {
+    let bits = i.size.get();
+    if i.op != Opcode::Or || !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let full = u64::MAX >> (64 - bits);
+    let tags = 0x8040201008040201u64 & full;
+    let mut pending = vec![(i.target?, false)];
+    let mut values = Vec::new();
+    let mut input = None;
+    // Bound both tree expansion and storage for shared subexpressions.
+    for _ in 0..64 {
+        let Some((id, stage)) = pending.pop() else {
+            let result = values.pop()?;
+            if result != tags.swap_bytes() >> (64 - bits) {
+                return None;
+            }
+            let mut op = i.clone();
+            op.op = if bits == 32 {
+                Opcode::Bswap32
+            } else {
+                Opcode::Bswap64
+            };
+            op.src = vec![input?];
+            return Some(Simplification::Replace(Box::new(op)));
+        };
+        let Some(d) = f.defs.get(&id).filter(|d| {
+            d.size == i.size && matches!(d.op, Opcode::Shl | Opcode::Lsr | Opcode::And | Opcode::Or)
+        }) else {
+            if input.replace(id).is_some_and(|v| v != id) {
+                return None;
+            }
+            values.push(tags);
+            continue;
+        };
+        if !stage {
+            pending.push((id, true));
+            if d.op == Opcode::Or {
+                pending.push((d.src[1], false));
+            }
+            pending.push((d.src[0], false));
+            continue;
+        }
+        let x = values.pop()?;
+        let value = if d.op == Opcode::Or {
+            x | values.pop()?
+        } else {
+            let k = c.get(d.src[1])? as u64;
+            match d.op {
+                Opcode::And if k == (k & 0x0101010101010101) * 255 => x & k,
+                Opcode::Lsr if k < bits as u64 && k.is_multiple_of(8) => x >> k,
+                Opcode::Shl if k < bits as u64 && k.is_multiple_of(8) => (x << k) & full,
+                _ => return None,
+            }
+        };
+        values.push(value);
+    }
+    None
+}
+
 // Main Entry Point
 
 /// Run the InstCombine pass on a function.
@@ -282,6 +344,7 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         // Bitwise (all handled by unified simplify_bitwise)
         Opcode::And | Opcode::Or | Opcode::Xor => simplify_bitwise(insn, consts, facts)
             .or_else(|| rotate(insn, consts, facts))
+            .or_else(|| byte_swap(insn, consts, facts))
             .or_else(|| decided(insn, consts, facts)),
 
         // Comparisons (all handled by unified simplify_comparison)

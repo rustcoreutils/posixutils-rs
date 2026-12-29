@@ -124,3 +124,4 @@ Recheck changed assembly and all runtime assertions on each iteration.
 | select AArch64 unsigned bit field extracts | 94 | 77 | 80 | extract becomes ubfx w0, w0, #7, #5. |
 | fuse single-use AArch64 multiply and add | 36 | 77 | 82 | product becomes one madd. |
 | combine complementary shifts into integer rotates | 67 | 79 | 84 | rotate emits rorl and ror respectively. |
+| recognize byte reversals through whole-byte masks and shifts | 63 | 81 | 86 | swap emits one bswap or rev plus moves. |

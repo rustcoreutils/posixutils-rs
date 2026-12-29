@@ -788,6 +788,56 @@ impl Function {
     }
 }
 
+/// Sink a single-use integer division into the sole successor that
+/// needs it. Cross only pure operations and the conditional branch.
+pub(crate) fn sink_divisions(f: &mut Function, t: &crate::types::TypeTable) {
+    let mut users = HashMap::new();
+    for b in &f.blocks {
+        for i in &b.insns {
+            for src in i.uses() {
+                users
+                    .entry(src)
+                    .and_modify(|u| *u = None)
+                    .or_insert(Some(b.id));
+            }
+        }
+    }
+    for h in 0..f.blocks.len() {
+        let head = &f.blocks[h];
+        if head.insns.last().is_none_or(|i| i.op != Opcode::Cbr) {
+            continue;
+        }
+        for (j, i) in head.insns.iter().enumerate().rev().skip(1) {
+            if matches!(
+                i.op,
+                Opcode::DivU | Opcode::DivS | Opcode::ModU | Opcode::ModS
+            ) {
+                let Some(Some(dest)) = i.target.and_then(|p| users.get(&p)) else {
+                    break;
+                };
+                if *dest == head.id || !head.children.contains(dest) {
+                    break;
+                }
+                let Some(k) = f.block_index(*dest) else { break };
+                let b = &f.blocks[k];
+                if b.parents != [head.id]
+                    || b.addr_taken
+                    || b.insns.iter().any(|i| i.op == Opcode::Phi)
+                {
+                    break;
+                }
+                let div =
+                    std::mem::replace(&mut f.blocks[h].insns[j], Instruction::new(Opcode::Nop));
+                f.blocks[k].insns.insert(0, div);
+                break;
+            }
+            if i.effect(Some(t)) != super::InsnEffect::Pure {
+                break;
+            }
+        }
+    }
+}
+
 /// Convert dense switches returning byte-sized constants into a
 /// guarded lookup. Reuse a case block only if no other edge enters it.
 pub(crate) fn switch_tables(

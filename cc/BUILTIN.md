@@ -26,10 +26,9 @@ the keyword tag is not consulted while parsing.
 
 ### `__has_builtin`
 
-Answered in `token/preprocess.rs` (`eval_has_builtin_expr`, inside `#if`) and
-`token/preprocess_macro.rs` (`eval_has_builtin`, in running text), both from
-`builtins.rs`: a name answers 1 when it is in `SUPPORTED_BUILTINS` (or tagged
-`kw::BUILTIN`, which `builtins.rs` tests keep identical) and `available_on`
+`eval_has_builtin` in `token/preprocess_macro.rs` handles both `#if` and
+ordinary expansion. It checks an interned ID against `kw::BUILTIN` or a
+string against `SUPPORTED_BUILTINS`, then asks `builtins::available_on` for
 the target. `available_on` withholds the `f128` constants on macOS, which has
 no `_Float128`, the `f64x` ones on Apple's aarch64, which has no `_Float64x`, and the `__builtin_ms_va_*` names off x86-64, where gcc has
 none of them.
@@ -199,7 +198,7 @@ value gcc folds them to on both targets; at run time they stay undefined.
 
 | Builtin | Description |
 |---------|-------------|
-| `__builtin_constant_p(expr)` | 1 if `expr` is a compile-time constant, by gcc's rules. A parse-time constant (integer or floating) and the address of a string literal's first character (`"hi"`, `&"hi"[0]`, through a conversion that keeps the representation) answer 1 at once; any other pointer or aggregate, and anything at `-O0`, answers 0 at once. The rest becomes `Opcode::ConstantP` at `-O1`+, which `sccp` resolves to 1 if propagation proves the operand constant -- after inlining, so an inline function's parameter is one where the caller passes a constant -- and `ir::lower` resolves to 0 otherwise. An operand with side effects answers 0 and is not linearized; one that may only trap (`"hi"[0]`, `x / y`) is computed for the question and deleted unrun once it is answered |
+| `__builtin_constant_p(expr)` | 1 if `expr` is a compile-time constant, by gcc's rules. A parse-time constant (integer or floating) and the address of a string literal's first character (`"hi"`, `&"hi"[0]`, through a conversion that keeps the representation) answer 1 at once; any other pointer or aggregate, and anything at `-O0`, answers 0 at once. The rest becomes `Opcode::ConstantP` at `-O1`+, which `sccp` resolves to 1 if propagation proves the operand constant -- after inlining, so an inline function's parameter is one where the caller passes a constant -- and the final SCCP settlement answers 0 otherwise, with `ir::lower` as a fallback. An operand with side effects answers 0 and is not linearized; one that may only trap (`"hi"[0]`, `x / y`) is computed for the question and deleted unrun once it is answered |
 | `__builtin_types_compatible_p(t1, t2)` | `TypeTable::types_compatible` of two type names, top-level qualifiers ignored, including C17 6.7.2.2p4 enum-to-compatible-integer compatibility (`TypeTable::enum_compatible_type`) |
 | `__builtin_classify_type(expr)` | A code for the type family after the usual conversions: 0 void, 1 integer (including `char`, enumerations and `_Bool`), 5 pointer (including arrays, functions and string literals), 8 real floating, 9 complex, 12 struct, 13 union. The argument is not evaluated |
 | `__builtin_has_attribute(T-or-E, attr)` | Whether a declaration or a type has an attribute, as an integer constant; the operand is not evaluated. See [ATTR.md](ATTR.md#__builtin_has_attribute) |
@@ -249,7 +248,7 @@ A libm function computed in place is one IR opcode keyed on its type
 the target has no instruction for that type (`ArchMapper::computes_in_place`:
 binary128 on aarch64; on x86-64 `round`, `fmin` and `fmax`, and
 `nearbyint`, `roundeven` and `fma` unless the function's ISA has SSE4.1 or
-FMA) `call_library_fallbacks` turns it back into a call to the function
+FMA) `arch::mapping::run_mapping` turns it back into a call to the function
 the instruction names, after the optimizer, which could still fold it.
 
 Displacement: every bare name yields to `-fno-builtin[-NAME]`, a non-function
@@ -785,13 +784,15 @@ constants go in `FLOAT_CONSTANT_BUILTINS`.
 5. **Target mapping.** If a target has no instruction for it: a libm opcode
    gets a case in each `ArchMapper::computes_in_place`
    (`arch/x86_64/mapping.rs`, `arch/aarch64/mapping.rs`), and
-   `call_library_fallbacks` turns it into a call after the optimizer; any
-   other expansion goes in that target's `ArchMapper::map_insn`.
+   `arch::mapping::run_mapping` turns it into a call after the optimizer.
+   See `legalize_step` for shared rules and `ArchMapper::software_float`
+   for target-specific expansions. Check the result in `verify_mapped`.
 6. **Back ends.** Add an arm to `emit_insn` in `arch/x86_64/codegen.rs` and
    `arch/aarch64/codegen.rs`, with the emitter in that target's
-   `features.rs` (or `float.rs`, `atomic.rs`). Both `emit_insn`s end in
-   `_ => {}`, so a missing arm silently emits nothing. Fixed registers the
-   lowering clobbers go in `opcode_constraints` / `opcode_clobbers_r10_r11`
+   `features.rs` (or `float.rs`, `atomic.rs`). Both opcode matches are
+   exhaustive. They reject surviving phis and unresolved placeholders.
+   Record fixed register clobbers in
+   `opcode_constraints` / `opcode_clobbers_r10_r11`
    (x86-64) or `get_constraint_info_aarch64` /
    `opcode_clobbers_aarch64_scratches`; a lowering that calls a function
    goes in `is_call_like_x86_64` / `is_call_like_aarch64`. Name any library

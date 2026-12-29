@@ -8,6 +8,7 @@ what `__has_attribute` answers for it, and how to add a new one.
 - [Overview](#overview)
 - [Implemented Attributes](#implemented-attributes)
 - [Accepted and Ignored](#accepted-and-ignored)
+- [Attribute Declarations](#attribute-declarations)
 - [Not Recognised](#not-recognised)
 - [`__has_attribute`](#__has_attribute)
 - [`__builtin_has_attribute`](#__builtin_has_attribute)
@@ -16,7 +17,7 @@ what `__has_attribute` answers for it, and how to add a new one.
 
 ## Overview
 
-c17 accepts GNU attributes only:
+The parser recognizes GNU attributes and the C11 `_Noreturn` specifier.
 
 1. `__attribute__((name))` or `__attribute((name))`, with the name spelled
    `name` or `__name__`. Every recognised attribute has both spellings.
@@ -223,9 +224,9 @@ Linux kernel enables `__counted_by` only when a probe compiling one under
 
 ## `__has_attribute`
 
-Answers as gcc 13 does, through one function, `kw::has_attribute`, which
-both evaluators ask -- `eval_has_attribute` in `token/preprocess.rs` (`#if`)
-and the `BuiltinMacro::HasAttribute` arm in `token/preprocess_macro.rs` -- so
+The `BuiltinMacro::HasAttribute` arm of `eval_has_builtin` in
+`token/preprocess_macro.rs` calls `kw::has_attribute` for both ordinary
+expansion and `#if`. The conditional evaluator receives the result, so
 there is no second list to keep in step. It is nonzero exactly when
 `kw::attribute_supported` is, which the parser's "directive ignored" warning
 asks too: the name carries the `SUPPORTED_ATTR` tag in `kw.rs` -- every

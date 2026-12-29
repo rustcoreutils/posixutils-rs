@@ -486,6 +486,7 @@ fn optimize_functions(
         if !c.converged() {
             report.unconverged.push(c);
         }
+        crate::ir::loops::run(func, types);
         // A local whose every access was forwarded or deleted needs no slot.
         prune_locals(func);
     }

@@ -40,6 +40,7 @@ mod linearize_stmt;
 mod linearize_storage_order;
 mod linearize_vector;
 pub mod loadfwd;
+pub(crate) mod loops;
 pub mod lower;
 pub mod mach_o_dtors;
 pub mod memexpand;

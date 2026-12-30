@@ -487,3 +487,34 @@ fn codegen_object_alignment_precedes_its_type() {
         }
     }
 }
+
+/// A GDB printer needs the argument value, the spelling of its type,
+/// and enough layout to walk it, including tags defined in another unit.
+#[test]
+fn debug_record_argument_at_og() {
+    let src = "typedef struct Hidden Hidden;
+               typedef struct Node { unsigned low:3, high:5; Hidden *p; } Node;
+               int f(Node *n) { return n->high; }";
+    for target in [X86_64_LINUX, AARCH64_LINUX] {
+        let asm = asm_for_with("debug_record", target, src, &["-Og", "-g"]);
+        let info = asm.split_once(".section .debug_info").unwrap().1;
+        for (code, name) in [
+            (4, "n"),
+            (35, "Node"),
+            (37, "Node"),
+            (39, "Hidden"),
+            (36, "high"),
+        ] {
+            assert!(
+                info.contains(&format!(".uleb128 {code}\n    .asciz \"{name}\"")),
+                "{target}: {info}"
+            );
+        }
+        // DWARF 2 counts from the high end of the four-byte container.
+        assert!(
+            info.contains(".uleb128 4\n    .uleb128 5\n    .uleb128 24"),
+            "{target}: {info}"
+        );
+        assert!(info.contains(".long .Ldie_alias"), "{target}: {info}");
+    }
+}

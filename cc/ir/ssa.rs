@@ -120,7 +120,7 @@ fn analyze_variables(
         .iter()
         .map(|(name, local)| {
             // Only scalars can be promoted, and a volatile or atomic variable
-            // must go through memory. At `-g -O0` (`keep_user_locals`), keep
+            // must go through memory. At `-g -O0` or `-g -Og` (`keep_user_locals`), keep
             // named user variables and parameters in their stack homes so a
             // debugger can inspect every one of them.
             let debug_pinned = keep_user_locals && !local.synthetic && !name.starts_with('.');
@@ -528,7 +528,7 @@ pub fn ssa_convert(func: &mut Function, types: &TypeTable) {
 }
 
 /// Convert a function to SSA form, optionally keeping non-synthetic user
-/// locals and parameters in their stack slots (`keep_user_locals` for `-g -O0`).
+/// locals and parameters in their stack slots (`keep_user_locals` for `-g -O0` or `-g -Og`).
 pub fn ssa_convert_with_options(func: &mut Function, types: &TypeTable, keep_user_locals: bool) {
     let _ = convert_impl(func, types, keep_user_locals);
 }

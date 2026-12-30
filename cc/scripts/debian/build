@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Inside the pinned Debian container, as the unprivileged builder.
+set -euo pipefail
+cd /work
+package=$1
+export C17_MODE=$2
+[[ $C17_MODE == gcc || $C17_MODE == c17 ]]
+pin=$(grep -F -- "$package=" sources)
+[[ ${pin%%=*} == "$package" ]]
+out=$PWD/$package-$C17_MODE
+mkdir "$out"
+export C17_TRACE=$out/tools
+export C17_ASM_TRACE=$out/ir
+dsc=(src/"${package}_"*.dsc)
+[[ ${#dsc[@]} == 1 ]]
+# APT authenticated the archives against the pinned Sources index.
+dpkg-source --no-check -x "${dsc[0]}" "$out/tree"
+cd "$out/tree"
+[[ $(dpkg-parsechangelog -S Version) == "${pin#*=}" ]]
+multi=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+mkdir "$out/bin"
+for cmd in as host gcc cc "$multi-gcc" gcc-14 "$multi-gcc-14" c17; do
+    ln -s /work/tool "$out/bin/$cmd"
+done
+export PATH=$out/bin:$PATH CC=$C17_MODE C17_HOST_CC=$out/bin/host
+export DEB_BUILD_OPTIONS="parallel=${JOBS:-6}"
+case "$package:$multi" in
+    zlib:x86_64-linux-gnu) export DEB_BUILD_PROFILES=nobiarch ;;
+    python3.13:*)
+        DEB_BUILD_OPTIONS+=" nopgo nolto"
+        if [[ $multi == aarch64-linux-gnu && ${C17_QEMU:-0} == 1 ]]; then
+            # Parallelize only the two non-debug test runs under QEMU.
+            sed -i '/^command = sys.argv\[2\]$/a\
+if os.path.basename(os.getcwd()) in ("build-static", "build-shared"):\
+    command = command.replace("-j 1 ", "-j 6 ", 1)' debian/script.py
+        fi ;;
+esac
+export DH_VERBOSE=1
+dpkg-buildpackage -b -us -uc
+if [[ $package == sqlite3 ]]; then
+    # Debian builds without amalgamation. fts3_term.c appears in
+    # both lists, causing duplicate definitions even with GCC.
+    # shellcheck disable=SC2016
+    make -j"${JOBS:-6}" testfixture 'TESTFIXTURE_SRC0=$(filter-out $(TESTSRC),$(TESTSRC2)) libsqlite3.la'
+    ./testfixture test/main.test
+fi
+if [[ $package == nginx ]]; then /work/nginx-test; fi
+# A wrapper log made up of tool queries alone cannot qualify a package.
+awk -F '\t' '
+    $2=="host" && $4 ~ /\.c / {print "host C input:", $0; bad=1}
+    $2!="host" && $2!="as" && $4 ~ /\.c / && $4 ~ /(^| )-c / {compiled++}
+    END {print "C compile commands:", compiled+0; exit (!compiled || bad)}
+' "$C17_TRACE"

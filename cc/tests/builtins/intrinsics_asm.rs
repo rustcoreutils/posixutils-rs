@@ -98,3 +98,15 @@ fn builtins_trap_is_a_trap_instruction() {
         }
     }
 }
+
+#[test]
+fn builtins_pause_keeps_stores_on_both_sides() {
+    use crate::common::asm_probe::{asm_for_with, body_of, X86_64_LINUX};
+    let src = "void f(int *p) { *p = 37; __builtin_ia32_pause(); *p = 43; }";
+    for opt in ["-O0", "-O2"] {
+        let asm = asm_for_with("builtin_pause", X86_64_LINUX, src, &[opt]);
+        let body = body_of(&asm, "f");
+        let (before, after) = body.split_once("pause").unwrap();
+        assert!(before.contains("$37") && after.contains("$43"), "{body}");
+    }
+}

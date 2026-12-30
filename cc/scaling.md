@@ -84,3 +84,16 @@ with a single ordinary read and no intervening side effects qualifies.
 [Execution tests](tests/opt/memopt_blockops.rs) check that writes to the
 source cannot change the parameter. These are Linux observations.
 AArch64 frame measurements use cross compilation.
+
+## Generated PostgreSQL parser
+
+The [Debian 17.12 build](debian.md) on amd64 exposed a different
+large join in `src/backend/parser/gram.c`. Its 2,040,467 linear IR
+instructions included a parser function with 3,001 blocks. Sampling
+during a compile that ran for over four minutes put the hot loop in
+SCCP's phi transfer. Each incoming edge and operand could rescan the
+entire list. The sparse solver now batches updates for phis wider than
+16 inputs. One replay of the logged command with `--stats` took 13.8 s
+and produced a byte-identical object (43,145 lowered instructions).
+Both observations were under concurrent package builds. Use
+`wide_phi_updates_share_one_scan` for a load-independent work check.

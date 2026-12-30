@@ -1,0 +1,30 @@
+diff --git a/cc/main.rs b/cc/main.rs
+index c64c280d..02fee5f8 100644
+--- a/cc/main.rs
++++ b/cc/main.rs
+@@ -242,6 +242,25 @@ impl pipeline::Observer for DriverObserver<'_> {
+     ) {
+         let args = self.args;
+         dump_ir(args, module, types, stage);
++        if stage == "post-lower" {
++            if let Some(path) = std::env::var_os("C17_ASM_TRACE") {
++                let inline = module
++                    .functions
++                    .iter()
++                    .filter(|f| f.emit)
++                    .flat_map(|f| &f.blocks)
++                    .flat_map(|b| &b.insns)
++                    .filter(|i| i.op == ir::Opcode::Asm)
++                    .count();
++                let mut file = std::fs::OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(path)
++                    .unwrap();
++                let line = format!("{} {} {}\n", inline, module.toplevel_asm.len(), self.path);
++                file.write_all(line.as_bytes()).unwrap();
++            }
++        }
+         if args.stats && matches!(stage, "post-linearize" | "optimized-ssa" | "post-lower") {
+             let count: usize = module
+                 .functions

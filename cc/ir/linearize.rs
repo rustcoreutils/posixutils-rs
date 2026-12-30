@@ -745,7 +745,7 @@ pub struct Linearizer<'a> {
     pub(crate) module: Module,
     /// Whether to run SSA conversion after linearization
     pub(crate) run_ssa: bool,
-    /// At `-g -O0`, keep user-named locals and parameters in stack slots so
+    /// At `-g -O0` or `-g -Og`, keep user-named locals and parameters in stack slots so
     /// DWARF can report their locations.
     pub(crate) keep_debug_locals: bool,
     /// Symbol table for looking up enum constants, etc.
@@ -8272,7 +8272,7 @@ impl<'a> Linearizer<'a> {
 pub struct LinearizeOptions {
     /// `-g`.
     pub debug: bool,
-    /// Keep user locals/parameters homed on the stack (`-g -O0`).
+    /// Keep user locals/parameters homed on the stack (`-g -O0` or `-g -Og`).
     pub keep_debug_locals: bool,
     /// `-ftrapping-math`, the default; see [`Linearizer::trapping_math`].
     pub trapping_math: bool,

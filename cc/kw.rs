@@ -888,6 +888,7 @@ define_keywords! {
     (BUILTIN_CPU_SUPPORTS, "__builtin_cpu_supports", BUILTIN | X86_64_ONLY),
     (BUILTIN_CPU_IS,       "__builtin_cpu_is",       BUILTIN | X86_64_ONLY),
     // One machine instruction each: `parse::ast::MachineOp`.
+    (BUILTIN_IA32_PAUSE,    "__builtin_ia32_pause",    BUILTIN | X86_64_ONLY),
     (BUILTIN_IA32_RDTSC,    "__builtin_ia32_rdtsc",    BUILTIN | X86_64_ONLY),
     (BUILTIN_IA32_RDTSCP,   "__builtin_ia32_rdtscp",   BUILTIN | X86_64_ONLY),
     (BUILTIN_IA32_CVTPD2PS, "__builtin_ia32_cvtpd2ps", BUILTIN | X86_64_ONLY),

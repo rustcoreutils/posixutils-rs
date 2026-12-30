@@ -282,7 +282,7 @@ pub fn compile_tokens(
         target,
         ir::linearize::LinearizeOptions {
             debug: opts.debug,
-            keep_debug_locals: opts.debug && !opts.optimization.optimizes(),
+            keep_debug_locals: opts.optimization.keep_debug_locals(opts.debug),
             trapping_math: opts.trapping_math,
             fp_rounding: opts.fp_rounding,
             exceptions: opts.exceptions,
@@ -308,6 +308,14 @@ pub fn compile_tokens(
     // Set DWARF metadata. Every path it records goes through the debug
     // prefix map, as gcc's does: the compilation directory, the primary
     // source's name, and each `.file`.
+    if opts.debug {
+        module.typedefs = symbols
+            .all_symbols()
+            .iter()
+            .filter(|s| s.scope_depth == 0 && s.is_typedef())
+            .map(|s| (s.name, s.typ))
+            .collect();
+    }
     let map = opts.debug_prefix_map;
     module.source_name = Some(map.apply(opts.source_name).into_owned());
     module.comp_dir = std::env::current_dir()

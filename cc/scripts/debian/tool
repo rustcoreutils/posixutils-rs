@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Invoked via symlinks in the private build PATH. Keep link and include
+# directory queries out of the compiler wrapper to prevent recursion.
+set -eu
+name=${0##*/}
+printf -v args '%q ' "$@"
+# CPython link lines exceed a single stdio buffer. Serialize each record.
+{
+    flock 9
+    printf '%s\t%s\t%s\t%s\n' "$C17_MODE" "$name" "$PWD" "$args" >&9
+} 9>>"$C17_TRACE"
+case $name in
+    as)
+        if [[ $C17_MODE == c17 && -f ${!#} ]]; then
+            awk '/^[ \t]+[a-z]/ {n++} /\.cfi_/ {c++} /\.loc[ \t]/ {l++}
+                END {print n+0,c+0,l+0}' "${!#}" >>"$C17_TRACE.asm"
+        fi
+        exec /usr/bin/as "$@" ;;
+    host) exec /usr/bin/gcc "$@" ;;
+    *) if [[ $C17_MODE == gcc ]]; then exec /usr/bin/gcc "$@"; fi
+       exec /work/compiler "$@" ;;
+esac

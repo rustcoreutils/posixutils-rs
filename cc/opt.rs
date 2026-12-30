@@ -46,6 +46,7 @@ use crate::types::TypeTable;
 pub struct Optimization {
     /// 0-3, as in `-O0`..`-O3`. `-Og` is 1 and `-Os` is 2.
     level: u8,
+    for_debug: bool,
     /// `-Os`: prefer smaller code where the choice arises. Read by
     /// `__OPTIMIZE_SIZE__`; c17 makes no size-vs-speed choice of its own yet.
     for_size: bool,
@@ -69,9 +70,6 @@ impl Optimization {
             "1" => (1, false),
             "2" => (2, false),
             "3" => (3, false),
-            // GCC's "optimize for debugging": -O1 minus the passes that
-            // confuse a debugger. c17 has no such pass to drop, so the level
-            // is all that carries over.
             "g" => (1, false),
             // -Os is -O2 without the size-increasing choices. c17 makes no
             // size-vs-speed choice yet, so the flag records the intent and
@@ -101,8 +99,13 @@ impl Optimization {
         Ok(Self {
             level,
             for_size,
+            for_debug: spelling == "g",
             no_inline: false,
         })
+    }
+
+    pub(crate) fn keep_debug_locals(&self, debug: bool) -> bool {
+        debug && (self.for_debug || !self.optimizes())
     }
 
     /// Whether any optimization runs at all. Drives `__OPTIMIZE__`.
@@ -379,7 +382,7 @@ pub fn optimize_module(
 
     // Promote locals whose addresses stopped escaping once their callees were
     // inlined (e.g. `static inline void inc(int *p) { (*p)++; }` on `&x`).
-    if opt.optimizes() {
+    if opt.optimizes() && !opt.keep_debug_locals(module.debug) {
         let verify = verify_ir_each_pass();
         for func in &mut module.functions {
             if func.emit && ssa::promote_after_inlining(func, types) && verify {
@@ -672,8 +675,7 @@ int f(void) { if (__builtin_setjmp(buf)) return 7; g(); return 0; }
             ("1", true, false),
             ("2", true, true),
             ("3", true, true),
-            // -Og is -O1 minus the debugger-hostile passes; c17 has none to
-            // drop, so only the level carries over.
+            // -Og keeps named locals available to the debugger.
             ("g", true, false),
             // -Os is -O2 without the size-increasing choices.
             ("s", true, true),

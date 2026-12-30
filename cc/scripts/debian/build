@@ -27,7 +27,14 @@ export PATH=$out/bin:$PATH CC=$C17_MODE C17_HOST_CC=$out/bin/host
 export DEB_BUILD_OPTIONS="parallel=${JOBS:-6}"
 case "$package:$multi" in
     zlib:x86_64-linux-gnu) export DEB_BUILD_PROFILES=nobiarch ;;
-    python3.13:*) DEB_BUILD_OPTIONS+=" nopgo nolto" ;;
+    python3.13:*)
+        DEB_BUILD_OPTIONS+=" nopgo nolto"
+        if [[ $multi == aarch64-linux-gnu && ${C17_QEMU:-0} == 1 ]]; then
+            # Parallelize only the two non-debug test runs under QEMU.
+            sed -i '/^command = sys.argv\[2\]$/a\
+if os.path.basename(os.getcwd()) in ("build-static", "build-shared"):\
+    command = command.replace("-j 1 ", "-j 6 ", 1)' debian/script.py
+        fi ;;
 esac
 export DH_VERBOSE=1
 dpkg-buildpackage -b -us -uc

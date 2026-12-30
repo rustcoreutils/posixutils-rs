@@ -239,8 +239,10 @@ commands, reviewed variants and assembler options.
   two pinned torture comparisons, review skips and run reproducible
   differential tests with defined inputs and recorded seeds.
 - [ ] Run the pinned CPython debug build on native Linux arm64 and require
-  its GDB pretty-printer suite to pass. QEMU user-mode runtime tests in
-  F do not exercise native ptrace.
+  its GDB pretty-printer suite to pass. Run the two process pool
+  `test_map_timeout` cases and spawn `test_wait_integer` at the original
+  deadlines. QEMU user mode in F lacks native ptrace and adds substantial
+  process startup overhead.
 - [ ] Complete the Debian matrix and assembler decision in F. Confirm
   both architecture scores meet D under the reviewed rubric.
 - [ ] Review C through E with source deltas and growth evidence. Refresh

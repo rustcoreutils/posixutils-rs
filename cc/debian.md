@@ -34,6 +34,7 @@ Run the following in Bash, setting `arch` to each of `amd64` and `arm64`.
 ```sh
 set -eu
 arch=amd64
+C17_QEMU=0  # Set to 1 for arm64 under QEMU.
 work=$(mktemp -d)
 cp cc/scripts/debian/* "$work/"
 case "$arch" in
@@ -46,7 +47,7 @@ trap 'docker stop "$id" >/dev/null' EXIT
 docker exec "$id" nice /work/prepare
 while IFS='=' read -r package version; do
     for compiler in gcc c17; do
-        docker exec -u builder "$id" nice /work/build "$package" "$compiler" \
+        docker exec -u builder -e C17_QEMU="$C17_QEMU" "$id" nice /work/build "$package" "$compiler" \
             >"$work/$package-$compiler.log" 2>&1
     done
 done <cc/scripts/debian/sources
@@ -77,10 +78,10 @@ Debian exclusions. They describe this snapshot only.
 | curl | Pass | Pass | OpenSSL 1,639 and GnuTLS 1,636 tests passed on each CPU |
 | openssh | Pass | Pass | 742 unit tests on each CPU, compatibility and package checks |
 | nginx | Pass | Pass | Three HTTP 200 responses |
-| postgresql-17 | Pass | Pending | All 229 main regression tests on amd64, plus package suites |
+| postgresql-17 | Pass | Pass | 229 main regressions on each CPU, plus package suites |
 | python3.13 | Pass | Pending | Three variants, two matched shared failures on amd64 |
 
-For PostgreSQL on amd64 both compilers produced 22,001 TAP lines
+For PostgreSQL on both CPUs each compiler produced 22,001 test lines
 starting with `ok` and the same eight `not ok` lines marked TODO
 (four PTY skips and four SJIS restore expectations). The package
 passed after adding a child reaper. Without one, both controls stopped
@@ -105,9 +106,8 @@ Compare the staged libz, libevent, xz, sqlite3, curl, ssh, nginx and
 postgres binaries with `readelf -Whldn --dyn-syms`. On amd64 both
 compilers produced ET_DYN, GNU_RELRO, a non-executable GNU_STACK,
 a stack check and fortified libc calls in each sample. All except
-libz requested immediate binding. The first seven arm64 samples also
-matched these checks and showed BTI with both compilers. These checks show
-the presence of the
+libz requested immediate binding. The first eight arm64 samples also
+matched these checks and showed BTI with both compilers.
 The number of fortified call sites can vary.
 
 ## Reviewed differences
@@ -149,6 +149,45 @@ The number of fortified call sites can vary.
   amd64 minimal interpreter was ET_DYN with c17 and ET_EXEC with GCC.
   Both had RELRO, NX stack, stack checks and fortified calls without
   immediate binding.
+
+### CPython under QEMU
+
+For both compilers the arm64 test launcher in `debian/script.py`
+keeps one worker for debug and uses six instead of one for static
+and shared. This changes only scheduling. The build flags, test
+selection and in-package deadlines stay the same. Run any timing
+checks below separately from the package tree.
+
+Both debug builds failed the forkserver and spawn variants of
+`test_map_timeout` in `test_concurrent_futures.test_process_pool`.
+Neither of the first two results arrived within five seconds. In
+isolation both compilers passed forkserver and missed the spawn
+deadline. For the approved timing check, copy the test package to
+a separate directory named `scaled` and change only the sleep list
+from `[0, 0, 6]` to `[0, 0, 60]` and the timeout from 5 to 50 in
+`executor.py`'s `test_map_timeout`. From the directory containing
+`scaled`, run each build's interpreter as follows.
+
+```sh
+"$python" -m unittest -v \
+    scaled.test_process_pool.ProcessPoolForkserverProcessPoolExecutorTest.test_map_timeout \
+    scaled.test_process_pool.ProcessPoolSpawnProcessPoolExecutorTest.test_map_timeout
+```
+
+Both debug interpreters passed both scaled tests. The test still
+requires exactly two completed results and a timeout on the third.
+Keep the package tests unchanged and require the original deadlines
+on native arm64.
+
+In `test_multiprocessing_spawn.test_misc.TestWait.test_wait_integer`
+the child sleeps for three seconds. The full c17 debug run missed
+the child exit deadline. The GCC run missed the earlier semaphore
+deadline. An isolated debug run measured
+5.34 seconds with c17 and 6.32 with GCC, above the five-second limit.
+Both passed a separate copy changing only the first upper bound from
+`expected + 2` to `expected + 7`. Keep the original lower bound, sentinel
+and pipe results and both 0.4-second limits. Require the original
+five-second bound on native arm64.
 
 ## Assembler decision
 

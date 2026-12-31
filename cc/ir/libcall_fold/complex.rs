@@ -84,12 +84,13 @@ pub(super) fn materialize(b: &mut Builder, call: &Instruction, (re, im): (FloatV
         .expect("a complex routine takes halves");
     let dest = if call.returns_via_sret() {
         let slot = call.src[0];
-        if let (Some(t), Some(ptr)) = (call.target, call.typ) {
+        if let (Some(t), Some(ptr)) = (call.target(), call.typ()) {
             b.copy_into(t, slot, ptr);
         }
         slot
     } else {
-        call.target.expect("a complex routine's result has storage")
+        call.target()
+            .expect("a complex routine's result has storage")
     };
     let half_bytes = i64::from(b.types.value_bits(typ).bytes_exact());
     for (half, at) in [(re, 0), (im, half_bytes)] {
@@ -154,7 +155,7 @@ mod tests {
         let stores = insns
             .iter()
             .filter(|i| i.op == Opcode::Store && i.src[0] == dest)
-            .map(|i| (i.offset, value(i.src[1])))
+            .map(|i| (i.offset(), value(i.src[1])))
             .collect();
         (stores, insns.iter().any(|i| i.op == Opcode::Call))
     }
@@ -220,7 +221,7 @@ mod tests {
         fx.push(insn);
         let insns = run_for(&mut fx, &linux(Arch::X86_64));
         assert_eq!(stored(&fx, &insns, slot), (vec![(0, 5.0), (8, 5.0)], false));
-        let copy = insns.iter().find(|i| i.target == Some(t)).unwrap();
+        let copy = insns.iter().find(|i| i.target() == Some(t)).unwrap();
         assert_eq!((copy.op, copy.src[0]), (Opcode::Copy, slot));
     }
 

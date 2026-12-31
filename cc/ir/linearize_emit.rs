@@ -2099,7 +2099,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             .with_size(size)
             .with_type(typ)
             .with_func(callee);
-        insn.src = args.to_vec();
+        insn.src = super::SmallOps::from_slice(args);
         self.emit(insn);
         result
     }
@@ -2123,9 +2123,9 @@ impl<'a> super::linearize::Linearizer<'a> {
             .with_size(self.types.value_bits(typ))
             .with_type(typ)
             .with_func(callee);
-        insn.src = vec![val];
-        insn.src_typ = Some(from);
-        insn.src_size = self.types.value_bits(from);
+        insn.src = super::SmallOps::from([val]);
+        insn.set_src_typ(Some(from));
+        insn.set_src_size(self.types.value_bits(from));
         self.emit(insn);
         result
     }
@@ -2186,7 +2186,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let mut phi = Instruction::phi(result, typ, size);
         for (end, value) in arms {
             let src = self.emit_phi_source(end, value, result, merge_bb, typ, size);
-            phi.phi_list.push((end, src));
+            phi.phi_list_mut().push((end, src));
         }
         self.emit(phi);
         result
@@ -2255,8 +2255,8 @@ impl<'a> super::linearize::Linearizer<'a> {
             .with_target(result)
             .with_src(x)
             .with_type_and_size(int_id, self.types.value_bits(int_id));
-        insn.src_typ = Some(typ);
-        insn.src_size = self.types.value_bits(typ);
+        insn.set_src_typ(Some(typ));
+        insn.set_src_size(self.types.value_bits(typ));
         self.emit(insn);
         result
     }
@@ -2983,7 +2983,7 @@ impl<'a> super::linearize::Linearizer<'a> {
                 result_typ,
                 Bits::new(32),
             );
-            phi_insn.phi_list.push((lhs_end_bb, phisrc1));
+            phi_insn.phi_list_mut().push((lhs_end_bb, phisrc1));
         }
         let phisrc2 = self.emit_phi_source(
             rhs_end_bb,
@@ -2993,7 +2993,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             result_typ,
             Bits::new(32),
         );
-        phi_insn.phi_list.push((rhs_end_bb, phisrc2));
+        phi_insn.phi_list_mut().push((rhs_end_bb, phisrc2));
         self.emit(phi_insn);
 
         result
@@ -3059,7 +3059,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         if short_circuits {
             let phisrc1 =
                 self.emit_phi_source(lhs_end_bb, one, result, merge_bb, result_typ, Bits::new(32));
-            phi_insn.phi_list.push((lhs_end_bb, phisrc1));
+            phi_insn.phi_list_mut().push((lhs_end_bb, phisrc1));
         }
         let phisrc2 = self.emit_phi_source(
             rhs_end_bb,
@@ -3069,7 +3069,7 @@ impl<'a> super::linearize::Linearizer<'a> {
             result_typ,
             Bits::new(32),
         );
-        phi_insn.phi_list.push((rhs_end_bb, phisrc2));
+        phi_insn.phi_list_mut().push((rhs_end_bb, phisrc2));
         self.emit(phi_insn);
 
         result

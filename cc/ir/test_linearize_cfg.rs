@@ -1282,7 +1282,7 @@ fn test_backward_goto_to_switch_label_restores_vla_stack() {
     let restoring_jump = func.blocks.iter().any(|bb| {
         bb.insns
             .iter()
-            .any(|i| i.op == Opcode::Br && i.bb_true == Some(label))
+            .any(|i| i.op == Opcode::Br && i.bb_true() == Some(label))
             && bb.insns.iter().any(|i| i.op == Opcode::StackRestore)
     });
     assert!(restoring_jump, "the backward goto restores no stack");
@@ -1889,7 +1889,7 @@ fn nested_scopes_each_release_only_their_own_vlas() {
     let mut restores = Vec::new();
     for insn in func.blocks.iter().flat_map(|b| b.insns.iter()) {
         match insn.op {
-            Opcode::StackSave => saves.push(insn.target.expect("stacksave target")),
+            Opcode::StackSave => saves.push(insn.target().expect("stacksave target")),
             Opcode::StackRestore => restores.push(insn.src[0]),
             _ => {}
         }

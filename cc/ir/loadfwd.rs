@@ -81,6 +81,15 @@ pub(crate) fn run(func: &mut Function, types: &TypeTable, mi: &ModuleInfo) -> bo
     if func.blocks.is_empty() {
         return false;
     }
+    let has_ordinary_load = func.blocks.iter().any(|bb| {
+        bb.insns
+            .iter()
+            .any(|i| i.op == Opcode::Load && !i.is_volatile_access())
+    });
+    if !has_ordinary_load {
+        return false;
+    }
+    func.ensure_domtree();
     let am = AddrMap::build(func);
     let oracle = MemOracle::new(func, types, mi, &am);
 
@@ -109,23 +118,21 @@ pub(crate) fn run(func: &mut Function, types: &TypeTable, mi: &ModuleInfo) -> bo
     let mut changed = false;
     for (b, i, avail) in sites {
         let insn = &func.blocks[b].insns[i];
-        let (target, typ, size, pos) = (insn.target, insn.typ, insn.size, insn.pos);
+        let (target, typ, size, pos) = (insn.target(), insn.typ(), insn.size, insn.pos);
         let Some(target) = target else { continue };
         let (op, src_size, src_typ) = match avail.narrow {
             Some(n) => (Opcode::Trunc, n.from, n.typ),
             None => (Opcode::Copy, Bits::ZERO, None),
         };
-        func.blocks[b].insns[i] = Instruction {
-            op,
-            target: Some(target),
-            src: vec![avail.value],
-            typ,
-            size,
-            pos,
-            src_size,
-            src_typ,
-            ..Default::default()
-        };
+        let mut repl = Instruction::new(op)
+            .with_target(target)
+            .with_src(avail.value);
+        repl.set_typ(typ);
+        repl.size = size;
+        repl.pos = pos;
+        repl.set_src_size(src_size);
+        repl.set_src_typ(src_typ);
+        func.blocks[b].insns[i] = repl;
         changed = true;
     }
     changed
@@ -150,12 +157,12 @@ pub(crate) struct MemOracle<'a> {
     am: &'a AddrMap,
     /// `None` inside when escape analysis gave up on the function: nothing
     /// in it may be forwarded.
-    paths: OnceCell<Option<Paths>>,
+    paths: OnceCell<Option<Paths<'a>>>,
 }
 
 /// What the walk needs to know about the function's control flow and about
 /// which locals a callee can reach.
-struct Paths {
+struct Paths<'a> {
     esc: EscapeInfo,
     /// What each instruction touches, by `(block, index)`, computed once:
     /// the walk asks it of every instruction between a definition and a use,
@@ -164,7 +171,7 @@ struct Paths {
     /// Cached [`MemLoc`] for `Load`/`Store` instructions, computed once so
     /// backward scans never re-run `AddrMap::location_of`.
     locs: Vec<Vec<Option<MemLoc>>>,
-    dom: DomTree,
+    dom: std::borrow::Cow<'a, DomTree>,
     /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding
     /// `HashMap`/`HashSet` lookups and successor clones per query (OPTM-3).
     preds: Vec<Vec<usize>>,
@@ -219,7 +226,7 @@ impl<'a> MemOracle<'a> {
         }
     }
 
-    fn paths(&self) -> Option<&Paths> {
+    fn paths(&self) -> Option<&Paths<'a>> {
         self.paths
             .get_or_init(|| {
                 let esc = EscapeInfo::analyze(self.func, self.types);
@@ -271,11 +278,15 @@ impl<'a> MemOracle<'a> {
                 };
                 let preds = to_indices(&pred_map);
                 let succs = to_indices(&succ_map);
+                let dom = match self.func.cached_domtree() {
+                    Some(d) => std::borrow::Cow::Borrowed(d),
+                    None => std::borrow::Cow::Owned(domtree_build(self.func)),
+                };
                 Some(Paths {
                     esc,
                     access,
                     locs,
-                    dom: domtree_build(self.func),
+                    dom,
                     preds,
                     succs,
                     scratch: RefCell::new(ReachScratch::new(n)),
@@ -289,7 +300,7 @@ impl<'a> MemOracle<'a> {
     fn disjoint_field(&self, load: &Instruction, store: &Instruction) -> Option<bool> {
         let base = load.src[0];
         let addr = store.src[0];
-        let mut offset = store.offset;
+        let mut offset = store.offset();
         if addr != base {
             // Two distinct pointer arguments cannot both access a modified
             // object through independent bases if either is restricted.
@@ -319,9 +330,9 @@ impl<'a> MemOracle<'a> {
         let within = |off: i64| i32::try_from(off).is_ok();
         Some(
             within(offset)
-                && within(load.offset)
-                && (offset + i64::from(width) <= load.offset
-                    || load.offset + i64::from(load.size.bytes_exact()) <= offset),
+                && within(load.offset())
+                && (offset + i64::from(width) <= load.offset()
+                    || load.offset() + i64::from(load.size.bytes_exact()) <= offset),
         )
     }
 
@@ -341,7 +352,7 @@ impl<'a> MemOracle<'a> {
                 .and_then(|p| self.func.get_pseudo(*p))
                 .map(|p| &p.kind),
             Some(super::PseudoKind::Arg(_))
-        ) && load.typ.is_some_and(|t| self.types.is_integer(t))
+        ) && load.typ().is_some_and(|t| self.types.is_integer(t))
             && matches!(load.size.get(), 8 | 16 | 32 | 64)
         {
             for j in (i.saturating_sub(64)..i).rev() {
@@ -354,13 +365,13 @@ impl<'a> MemOracle<'a> {
                 }
                 if matches!(d.op, Opcode::Load | Opcode::Store)
                     && d.src.first() == load.src.first()
-                    && d.offset == load.offset
+                    && d.offset() == load.offset()
                     && d.size == load.size
-                    && d.typ == load.typ
+                    && d.typ() == load.typ()
                 {
                     if d.op == Opcode::Load {
                         return Some(Available {
-                            value: d.target?,
+                            value: d.target()?,
                             narrow: None,
                         });
                     }
@@ -481,7 +492,7 @@ impl<'a> MemOracle<'a> {
                 if is_same_access(s, loc, types) {
                     // A load's target holds exactly the bytes that were
                     // read, so this one needs no narrowing.
-                    return insn.target.map(|t| {
+                    return insn.target().map(|t| {
                         Candidate::Value(Available {
                             value: t,
                             narrow: None,
@@ -857,14 +868,14 @@ mod tests {
 
     fn br(to: u32) -> Instruction {
         let mut i = Instruction::new(Opcode::Br);
-        i.bb_true = Some(BasicBlockId(to));
+        i.set_bb_true(Some(BasicBlockId(to)));
         i
     }
 
     fn cbr(cond: PseudoId, t: u32, e: u32) -> Instruction {
         let mut i = Instruction::new(Opcode::Cbr).with_src(cond);
-        i.bb_true = Some(BasicBlockId(t));
-        i.bb_false = Some(BasicBlockId(e));
+        i.set_bb_true(Some(BasicBlockId(t)));
+        i.set_bb_false(Some(BasicBlockId(e)));
         i
     }
 
@@ -1339,7 +1350,7 @@ mod tests {
             "the store narrowed; the value did not"
         );
         assert_eq!(fwd.src, vec![PseudoId(30)]);
-        assert_eq!(fwd.src_size, Bits::new(32));
+        assert_eq!(fwd.src_size(), Bits::new(32));
         assert_eq!(fwd.size, Bits::new(8));
     }
 
@@ -1389,7 +1400,7 @@ mod tests {
         assert!(b.run());
         let fwd = &b.f.blocks[0].insns[3];
         assert_eq!(fwd.op, Opcode::Trunc);
-        assert_eq!(fwd.src_size, Bits::new(32));
+        assert_eq!(fwd.src_size(), Bits::new(32));
     }
 
     /// A complex or aggregate argument may be an address or the caller's
@@ -1588,7 +1599,7 @@ mod tests {
             i32t,
             Bits::new(64),
         );
-        c.target = Some(PseudoId(0));
+        c.set_target(Some(PseudoId(0)));
         b.block(
             0,
             vec![

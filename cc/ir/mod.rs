@@ -66,8 +66,379 @@ use crate::float::{FloatVal, IntegerRounding, IntegralRounding};
 use crate::target::Target;
 use crate::types::{AddressSpace, TypeId, TypeTable};
 use crate::units::{Bits, ByteSize};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+
+/// Inline-first edge list for [`BasicBlock::parents`] and [`BasicBlock::children`].
+///
+/// Stores up to 4 block IDs inline in 24 bytes (the same size as `Vec`),
+/// avoiding heap allocation for >99% of CFG edges.
+pub type BlockList = SmallVec<[BasicBlockId; 4]>;
+
+/// Internal representation of [`SmallOps`]; private so callers can never
+/// construct an inline variant with `len > 3`.
+#[derive(Debug, Clone)]
+enum SmallOpsRepr {
+    Inline {
+        ops: [PseudoId; 3],
+        len: u8,
+    },
+    #[expect(
+        clippy::box_collection,
+        reason = "keeps SmallOps at 16 bytes so Instruction fits in a 64-byte cache line"
+    )]
+    Heap(Box<Vec<PseudoId>>),
+}
+
+/// Inline-first operand list for [`Instruction::src`].
+///
+/// Holds up to 3 `PseudoId` operands inline in 16 bytes with zero heap
+/// allocation, spilling to a boxed `Vec` only for 4+ operands (wide calls or
+/// inline assembly).
+#[derive(Debug, Clone)]
+pub struct SmallOps(SmallOpsRepr);
+
+impl PartialEq for SmallOps {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallOps {}
+
+impl Default for SmallOps {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmallOps {
+    /// Empty inline operand list.
+    #[inline]
+    pub const fn new() -> Self {
+        Self(SmallOpsRepr::Inline {
+            ops: [PseudoId(0); 3],
+            len: 0,
+        })
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(self.0, SmallOpsRepr::Inline { .. })
+    }
+
+    /// Build from a slice, keeping `<= 3` operands inline.
+    #[inline]
+    pub fn from_slice(slice: &[PseudoId]) -> Self {
+        if slice.len() <= 3 {
+            let mut ops = [PseudoId(0); 3];
+            ops[..slice.len()].copy_from_slice(slice);
+            Self(SmallOpsRepr::Inline {
+                ops,
+                len: slice.len() as u8,
+            })
+        } else {
+            Self(SmallOpsRepr::Heap(Box::new(slice.to_vec())))
+        }
+    }
+
+    /// Append an operand, spilling to the heap only on the 4th element.
+    #[inline]
+    pub fn push(&mut self, p: PseudoId) {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } if usize::from(*len) < 3 => {
+                ops[usize::from(*len)] = p;
+                *len += 1;
+            }
+            SmallOpsRepr::Inline { ops, len } => {
+                let mut v = Vec::with_capacity(4);
+                v.extend_from_slice(&ops[..usize::from(*len)]);
+                v.push(p);
+                self.0 = SmallOpsRepr::Heap(Box::new(v));
+            }
+            SmallOpsRepr::Heap(v) => v.push(p),
+        }
+    }
+
+    /// Remove and return the last operand, if any.
+    #[inline]
+    pub fn pop(&mut self) -> Option<PseudoId> {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(ops[usize::from(*len)])
+                }
+            }
+            SmallOpsRepr::Heap(v) => v.pop(),
+        }
+    }
+
+    /// Remove all operands.
+    #[inline]
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { len, .. } => *len = 0,
+            SmallOpsRepr::Heap(v) => v.clear(),
+        }
+    }
+
+    /// Shorten to at most `new_len` operands.
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { len, .. } => {
+                if new_len < usize::from(*len) {
+                    *len = new_len as u8;
+                }
+            }
+            SmallOpsRepr::Heap(v) => v.truncate(new_len),
+        }
+    }
+
+    /// Retain only operands matching `f`.
+    pub fn retain(&mut self, mut f: impl FnMut(&PseudoId) -> bool) {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
+                let old_len = usize::from(*len);
+                let mut write = 0;
+                for read in 0..old_len {
+                    if f(&ops[read]) {
+                        ops[write] = ops[read];
+                        write += 1;
+                    }
+                }
+                *len = write as u8;
+            }
+            SmallOpsRepr::Heap(v) => v.retain(f),
+        }
+    }
+
+    /// Insert `p` at `index`.
+    pub fn insert(&mut self, index: usize, p: PseudoId) {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } if usize::from(*len) < 3 => {
+                let n = usize::from(*len);
+                assert!(index <= n, "SmallOps::insert index out of bounds");
+                for i in (index..n).rev() {
+                    ops[i + 1] = ops[i];
+                }
+                ops[index] = p;
+                *len += 1;
+            }
+            SmallOpsRepr::Inline { ops, len } => {
+                let mut v = Vec::with_capacity(4);
+                v.extend_from_slice(&ops[..usize::from(*len)]);
+                v.insert(index, p);
+                self.0 = SmallOpsRepr::Heap(Box::new(v));
+            }
+            SmallOpsRepr::Heap(v) => v.insert(index, p),
+        }
+    }
+
+    /// Remove and return the operand at `index`.
+    pub fn remove(&mut self, index: usize) -> PseudoId {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
+                let n = usize::from(*len);
+                assert!(index < n, "SmallOps::remove index out of bounds");
+                let out = ops[index];
+                for i in index..n - 1 {
+                    ops[i] = ops[i + 1];
+                }
+                *len -= 1;
+                out
+            }
+            SmallOpsRepr::Heap(v) => v.remove(index),
+        }
+    }
+
+    /// Append all operands from `slice`.
+    #[inline]
+    pub fn extend_from_slice(&mut self, slice: &[PseudoId]) {
+        for &p in slice {
+            self.push(p);
+        }
+    }
+
+    /// View as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[PseudoId] {
+        match &self.0 {
+            SmallOpsRepr::Inline { ops, len } => &ops[..usize::from(*len)],
+            SmallOpsRepr::Heap(v) => v.as_slice(),
+        }
+    }
+
+    /// View as a mutable slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [PseudoId] {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => &mut ops[..usize::from(*len)],
+            SmallOpsRepr::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+impl std::hash::Hash for SmallOps {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Deref for SmallOps {
+    type Target = [PseudoId];
+    #[inline]
+    fn deref(&self) -> &[PseudoId] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for SmallOps {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [PseudoId] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<Vec<PseudoId>> for SmallOps {
+    #[inline]
+    fn from(v: Vec<PseudoId>) -> Self {
+        if v.len() <= 3 {
+            Self::from_slice(&v)
+        } else {
+            Self(SmallOpsRepr::Heap(Box::new(v)))
+        }
+    }
+}
+
+impl<const N: usize> From<[PseudoId; N]> for SmallOps {
+    #[inline]
+    fn from(arr: [PseudoId; N]) -> Self {
+        Self::from_slice(&arr)
+    }
+}
+
+impl From<&[PseudoId]> for SmallOps {
+    #[inline]
+    fn from(slice: &[PseudoId]) -> Self {
+        Self::from_slice(slice)
+    }
+}
+
+impl FromIterator<PseudoId> for SmallOps {
+    fn from_iter<I: IntoIterator<Item = PseudoId>>(iter: I) -> Self {
+        let mut ops = Self::new();
+        for p in iter {
+            ops.push(p);
+        }
+        ops
+    }
+}
+
+impl Extend<PseudoId> for SmallOps {
+    fn extend<I: IntoIterator<Item = PseudoId>>(&mut self, iter: I) {
+        for p in iter {
+            self.push(p);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallOps {
+    type Item = &'a PseudoId;
+    type IntoIter = std::slice::Iter<'a, PseudoId>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SmallOps {
+    type Item = &'a mut PseudoId;
+    type IntoIter = std::slice::IterMut<'a, PseudoId>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl IntoIterator for SmallOps {
+    type Item = PseudoId;
+    type IntoIter = SmallOpsIntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        match self.0 {
+            SmallOpsRepr::Inline { ops, len } => SmallOpsIntoIter::Inline { ops, pos: 0, len },
+            SmallOpsRepr::Heap(v) => SmallOpsIntoIter::Heap(v.into_iter()),
+        }
+    }
+}
+
+/// Owned iterator over [`SmallOps`].
+pub enum SmallOpsIntoIter {
+    Inline {
+        ops: [PseudoId; 3],
+        pos: u8,
+        len: u8,
+    },
+    Heap(std::vec::IntoIter<PseudoId>),
+}
+
+impl Iterator for SmallOpsIntoIter {
+    type Item = PseudoId;
+    #[inline]
+    fn next(&mut self) -> Option<PseudoId> {
+        match self {
+            Self::Inline { ops, pos, len } => {
+                if *pos < *len {
+                    let out = ops[usize::from(*pos)];
+                    *pos += 1;
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline { pos, len, .. } => {
+                let rem = usize::from(*len - *pos);
+                (rem, Some(rem))
+            }
+            Self::Heap(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SmallOpsIntoIter {}
+
+impl PartialEq<Vec<PseudoId>> for SmallOps {
+    fn eq(&self, other: &Vec<PseudoId>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[PseudoId]> for SmallOps {
+    fn eq(&self, other: &[PseudoId]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<const N: usize> PartialEq<[PseudoId; N]> for SmallOps {
+    fn eq(&self, other: &[PseudoId; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 const DEFAULT_PARAM_CAPACITY: usize = 8;
 
@@ -1853,48 +2224,6 @@ pub struct AsmData {
 
 // Instruction
 
-/// Every `PseudoId` slot of an [`Instruction`] that [`Instruction::mentioned`]
-/// reads, as an iterator of references: target, sources, indirect call
-/// target, phi operands, then asm outputs and inputs. Expanded once over a
-/// shared instruction and once (with `mut`) over a unique one, so the walk
-/// that reads the slots and the walk that rewrites them are one list.
-///
-/// The order is the inliner's: it allocates a caller pseudo for each callee
-/// pseudo in the order it first meets them.
-macro_rules! mention_slots {
-    ($insn:expr $(, $m:tt)?) => {{
-        let Instruction {
-            target,
-            src,
-            phi_list,
-            extra,
-            ..
-        } = $insn;
-        let (indirect, asm) = match extra {
-            Some(e) => {
-                let InsnExtra {
-                    indirect_target,
-                    asm_data,
-                    ..
-                } = &$($m)? **e;
-                (Some(indirect_target), Some(asm_data))
-            }
-            None => (None, None),
-        };
-        target
-            .into_iter()
-            .chain(src)
-            .chain(indirect.into_iter().flatten())
-            .chain(phi_list.into_iter().map(|(_, p)| p))
-            .chain(
-                asm.into_iter()
-                    .flatten()
-                    .flat_map(|d| (&$($m)? d.outputs).into_iter().chain(&$($m)? d.inputs))
-                    .map(|c| &$($m)? c.pseudo),
-            )
-    }};
-}
-
 /// Every `PseudoId` slot of an [`Instruction`] that [`Instruction::uses`]
 /// reads: `src`, `phi_list` (except on `PhiSource`, where `phi_list` is a
 /// back-pointer to the defining `Phi`), `indirect_target`, and inline-asm
@@ -1904,24 +2233,20 @@ macro_rules! mention_slots {
 macro_rules! use_slots {
     ($insn:expr $(, $m:tt)?) => {{
         let is_phi_source = $insn.op == Opcode::PhiSource;
-        let Instruction {
-            src,
-            phi_list,
-            extra,
-            ..
-        } = $insn;
-        let (indirect, asm) = match extra {
+        let Instruction { src, extra, .. } = $insn;
+        let (phi_list, indirect, asm) = match extra {
             Some(e) => {
                 let InsnExtra {
+                    phi_list,
                     indirect_target,
                     asm_data,
                     ..
                 } = &$($m)? **e;
-                (Some(indirect_target), Some(asm_data))
+                (Some(phi_list), Some(indirect_target), Some(asm_data))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        let phi_uses = if is_phi_source { None } else { Some(phi_list) };
+        let phi_uses = if is_phi_source { None } else { phi_list };
         src.into_iter()
             .chain(phi_uses.into_iter().flatten().map(|(_, p)| p))
             .chain(indirect.into_iter().flatten())
@@ -1940,95 +2265,431 @@ macro_rules! use_slots {
     }};
 }
 
-/// How a `Load` or `Store` reaches the object it accesses, as the
-/// object's type says: whether the object is `volatile`, and which address
-/// space it is in. A site whose access is of another type than the object's
-/// -- a bit-field's storage unit, an integer chunk of a struct -- says so
-/// with [`Instruction::with_access`], since nothing downstream can read the
-/// qualifiers back off the chunk's own type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Access {
-    pub volatile: bool,
-    pub space: AddressSpace,
-}
+mod insn_repr {
+    use super::{
+        AddressSpace, BasicBlockId, Bits, InsnExtra, Opcode, Position, PseudoId, SmallOps, TypeId,
+    };
 
-impl Access {
-    /// The access to an object of type `typ`.
-    pub fn of(types: &TypeTable, typ: TypeId) -> Self {
-        Access {
-            volatile: types.contains_volatile(typ),
-            space: types.address_space(typ),
+    /// Compact 4-byte `Option<PseudoId>` using `u32::MAX` as `None`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct OptPseudo(u32);
+
+    impl OptPseudo {
+        const NONE: Self = Self(u32::MAX);
+
+        #[inline]
+        fn from_opt(v: Option<PseudoId>) -> Self {
+            match v {
+                Some(p) => {
+                    debug_assert!(p.0 != u32::MAX, "PseudoId(u32::MAX) collides with sentinel");
+                    Self(p.0)
+                }
+                None => Self::NONE,
+            }
+        }
+
+        #[inline]
+        fn get(self) -> Option<PseudoId> {
+            (self.0 != u32::MAX).then_some(PseudoId(self.0))
         }
     }
 
-    /// Is the access through a segment register?
-    pub fn in_segment(self) -> bool {
-        self.space != AddressSpace::Generic
+    /// Compact 4-byte `Option<TypeId>` using `u32::MAX - 1` as `None` so
+    /// `Some(TypeId::INVALID)` (`u32::MAX`) round-trips faithfully.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct OptType(u32);
+
+    impl OptType {
+        const NONE: Self = Self(u32::MAX - 1);
+
+        #[inline]
+        fn from_opt(v: Option<TypeId>) -> Self {
+            match v {
+                Some(t) => {
+                    debug_assert!(t.0 != Self::NONE.0, "TypeId collides with OptType sentinel");
+                    Self(t.0)
+                }
+                None => Self::NONE,
+            }
+        }
+
+        #[inline]
+        fn get(self) -> Option<TypeId> {
+            (self.0 != Self::NONE.0).then_some(TypeId(self.0))
+        }
     }
 
-    /// Must the access stay exactly as written? A volatile one must, and
-    /// so must one through a segment, whose memory no pass can model.
-    pub fn observable(self) -> bool {
-        self.volatile || self.in_segment()
+    /// Compact 4-byte `Option<BasicBlockId>` using `u32::MAX` as `None`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct OptBlock(u32);
+
+    impl OptBlock {
+        const NONE: Self = Self(u32::MAX);
+
+        #[inline]
+        fn from_opt(v: Option<BasicBlockId>) -> Self {
+            match v {
+                Some(b) => {
+                    debug_assert!(
+                        b.0 != u32::MAX,
+                        "BasicBlockId(u32::MAX) collides with sentinel"
+                    );
+                    Self(b.0)
+                }
+                None => Self::NONE,
+            }
+        }
+
+        #[inline]
+        fn get(self) -> Option<BasicBlockId> {
+            (self.0 != u32::MAX).then_some(BasicBlockId(self.0))
+        }
+    }
+
+    /// Mutually exclusive 8-byte payload on [`Instruction`] (12 bytes, align 4).
+    ///
+    /// Branches carry `(bb_true, bb_false)`, memory/frame ops carry a 64-bit
+    /// `offset` stored as two `u32` words to keep 4-byte alignment, and
+    /// cross-type ops (conversions, comparisons, bit counts) carry `(src_typ, src_size)`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    enum InsnPayload {
+        #[default]
+        None,
+        Offset([u32; 2]),
+        Branch {
+            bb_true: OptBlock,
+            bb_false: OptBlock,
+        },
+        SrcType {
+            src_typ: OptType,
+            src_size: Bits,
+        },
+    }
+
+    #[inline]
+    fn split_i64(v: i64) -> [u32; 2] {
+        let bits = v as u64;
+        [bits as u32, (bits >> 32) as u32]
+    }
+
+    #[inline]
+    fn join_i64([lo, hi]: [u32; 2]) -> i64 {
+        (u64::from(lo) | (u64::from(hi) << 32)) as i64
+    }
+
+    /// An IR instruction, packed to a single 64-byte cache line.
+    ///
+    /// Up to 3 operands live inline in [`Self::src`] (`SmallOps`), optional IDs
+    /// use compact 4-byte sentinels, mutually exclusive branch/offset/source-type
+    /// fields share [`InsnPayload`], and rare fields (including `phi_list`, call
+    /// metadata, switch cases, and inline asm) live out of line in [`InsnExtra`].
+    #[derive(Debug, Clone)]
+    pub struct Instruction {
+        /// Source operands (up to 3 inline without heap allocation)
+        pub src: SmallOps,
+        /// The fields only phis, calls, switches, `asm` and atomics use, in one
+        /// box that every other instruction leaves empty. Read them through
+        /// [`Instruction::extra`] and set them through [`Instruction::extra_mut`].
+        pub extra: Option<Box<InsnExtra>>,
+        /// Source position for debug info
+        pub pos: Option<Position>,
+        /// Mutually exclusive branch targets, memory/frame offset, or source type/width.
+        payload: InsnPayload,
+        /// Result pseudo (compact 4-byte optional ID).
+        target: OptPseudo,
+        /// Type of the result (compact 4-byte optional TypeId).
+        typ: OptType,
+        /// Width of the result -- for every opcode.
+        pub size: Bits,
+        /// Opcode
+        pub op: Opcode,
+        /// For `Load` and `Store`: the object being accessed is `volatile`, so the
+        /// access itself is observable behaviour (C17 5.1.2.3p6) and no pass may
+        /// delete, merge, move or fold it.
+        pub is_volatile: bool,
+        /// For `Load` and `Store`: the address space of the object accessed --
+        /// x86-64's `__seg_fs`/`__seg_gs`, which the backend reaches through
+        /// the segment register.
+        pub addr_space: AddressSpace,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<SmallOps>() == 16);
+        assert!(std::mem::size_of::<InsnPayload>() == 12);
+        assert!(std::mem::size_of::<Instruction>() <= 64);
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<Instruction>() == 64);
+    };
+
+    impl Default for Instruction {
+        fn default() -> Self {
+            Self {
+                src: SmallOps::new(),
+                extra: None,
+                pos: None,
+                payload: InsnPayload::None,
+                target: OptPseudo::NONE,
+                typ: OptType::NONE,
+                size: Bits::new(0),
+                op: Opcode::Nop,
+                is_volatile: false,
+                addr_space: AddressSpace::Generic,
+            }
+        }
+    }
+
+    impl Instruction {
+        /// Result pseudo (target), if this instruction defines a value.
+        #[inline]
+        pub fn target(&self) -> Option<PseudoId> {
+            self.target.get()
+        }
+
+        /// Set or clear the result pseudo.
+        #[inline]
+        pub fn set_target(&mut self, target: Option<PseudoId>) {
+            self.target = OptPseudo::from_opt(target);
+        }
+
+        /// Result type (interned `TypeId`), if any.
+        #[inline]
+        pub fn typ(&self) -> Option<TypeId> {
+            self.typ.get()
+        }
+
+        /// Set or clear the result type.
+        #[inline]
+        pub fn set_typ(&mut self, typ: Option<TypeId>) {
+            self.typ = OptType::from_opt(typ);
+        }
+
+        /// True branch target (`Br` / `Cbr`).
+        #[inline]
+        pub fn bb_true(&self) -> Option<BasicBlockId> {
+            match self.payload {
+                InsnPayload::Branch { bb_true, .. } => bb_true.get(),
+                _ => None,
+            }
+        }
+
+        /// Set or clear the true branch target.
+        #[inline]
+        pub fn set_bb_true(&mut self, bb: Option<BasicBlockId>) {
+            let bb_false = self.bb_false();
+            if bb.is_none() && bb_false.is_none() {
+                if matches!(self.payload, InsnPayload::Branch { .. }) {
+                    self.payload = InsnPayload::None;
+                }
+            } else {
+                debug_assert!(
+                    matches!(self.payload, InsnPayload::None | InsnPayload::Branch { .. }),
+                    "conflicting payload {:?} when setting bb_true on {:?}",
+                    self.payload,
+                    self.op
+                );
+                self.payload = InsnPayload::Branch {
+                    bb_true: OptBlock::from_opt(bb),
+                    bb_false: OptBlock::from_opt(bb_false),
+                };
+            }
+        }
+
+        /// False branch target (`Cbr`).
+        #[inline]
+        pub fn bb_false(&self) -> Option<BasicBlockId> {
+            match self.payload {
+                InsnPayload::Branch { bb_false, .. } => bb_false.get(),
+                _ => None,
+            }
+        }
+
+        /// Set or clear the false branch target.
+        #[inline]
+        pub fn set_bb_false(&mut self, bb: Option<BasicBlockId>) {
+            let bb_true = self.bb_true();
+            if bb_true.is_none() && bb.is_none() {
+                if matches!(self.payload, InsnPayload::Branch { .. }) {
+                    self.payload = InsnPayload::None;
+                }
+            } else {
+                debug_assert!(
+                    matches!(self.payload, InsnPayload::None | InsnPayload::Branch { .. }),
+                    "conflicting payload {:?} when setting bb_false on {:?}",
+                    self.payload,
+                    self.op
+                );
+                self.payload = InsnPayload::Branch {
+                    bb_true: OptBlock::from_opt(bb_true),
+                    bb_false: OptBlock::from_opt(bb),
+                };
+            }
+        }
+
+        /// Byte offset for `Load`/`Store`, or frame level for `FrameAddress`/`ReturnAddress`.
+        #[inline]
+        pub fn offset(&self) -> i64 {
+            match self.payload {
+                InsnPayload::Offset(words) => join_i64(words),
+                _ => 0,
+            }
+        }
+
+        /// Set the memory/frame offset.
+        #[inline]
+        pub fn set_offset(&mut self, offset: i64) {
+            if offset == 0 {
+                if matches!(self.payload, InsnPayload::Offset(_)) {
+                    self.payload = InsnPayload::None;
+                }
+            } else {
+                debug_assert!(
+                    matches!(self.payload, InsnPayload::None | InsnPayload::Offset(_)),
+                    "conflicting payload {:?} when setting offset on {:?}",
+                    self.payload,
+                    self.op
+                );
+                self.payload = InsnPayload::Offset(split_i64(offset));
+            }
+        }
+
+        /// Source operand type for cross-type operations (`Opcode::reads_another_type`).
+        #[inline]
+        pub fn src_typ(&self) -> Option<TypeId> {
+            match self.payload {
+                InsnPayload::SrcType { src_typ, .. } => src_typ.get(),
+                _ => None,
+            }
+        }
+
+        /// Set or clear the source operand type.
+        #[inline]
+        pub fn set_src_typ(&mut self, typ: Option<TypeId>) {
+            let src_size = self.src_size();
+            if typ.is_none() && src_size == Bits::ZERO {
+                if matches!(self.payload, InsnPayload::SrcType { .. }) {
+                    self.payload = InsnPayload::None;
+                }
+            } else {
+                debug_assert!(
+                    matches!(
+                        self.payload,
+                        InsnPayload::None | InsnPayload::SrcType { .. }
+                    ),
+                    "conflicting payload {:?} when setting src_typ on {:?}",
+                    self.payload,
+                    self.op
+                );
+                self.payload = InsnPayload::SrcType {
+                    src_typ: OptType::from_opt(typ),
+                    src_size,
+                };
+            }
+        }
+
+        /// Source operand width for cross-type operations (`Opcode::reads_another_type`).
+        #[inline]
+        pub fn src_size(&self) -> Bits {
+            match self.payload {
+                InsnPayload::SrcType { src_size, .. } => src_size,
+                _ => Bits::ZERO,
+            }
+        }
+
+        /// Set the source operand width.
+        #[inline]
+        pub fn set_src_size(&mut self, size: Bits) {
+            let src_typ = self.src_typ();
+            if src_typ.is_none() && size == Bits::ZERO {
+                if matches!(self.payload, InsnPayload::SrcType { .. }) {
+                    self.payload = InsnPayload::None;
+                }
+            } else {
+                debug_assert!(
+                    matches!(
+                        self.payload,
+                        InsnPayload::None | InsnPayload::SrcType { .. }
+                    ),
+                    "conflicting payload {:?} when setting src_size on {:?}",
+                    self.payload,
+                    self.op
+                );
+                self.payload = InsnPayload::SrcType {
+                    src_typ: OptType::from_opt(src_typ),
+                    src_size: size,
+                };
+            }
+        }
+
+        /// Clear the mutually exclusive payload (useful when rewriting an instruction's opcode in place).
+        #[inline]
+        pub fn clear_payload(&mut self) {
+            self.payload = InsnPayload::None;
+        }
+
+        /// Visit every control-flow target block this instruction names (repeats included).
+        pub(in crate::ir) fn visit_control_targets(&self, mut f: impl FnMut(BasicBlockId)) {
+            if let InsnPayload::Branch { bb_true, bb_false } = self.payload {
+                if let Some(b) = bb_true.get() {
+                    f(b);
+                }
+                if let Some(b) = bb_false.get() {
+                    f(b);
+                }
+            }
+            if let Some(extra) = self.extra.as_deref() {
+                for &(_, _, b) in &extra.switch_cases {
+                    f(b);
+                }
+                if let Some(b) = extra.switch_default {
+                    f(b);
+                }
+                if let Some(asm) = extra.asm_data.as_deref() {
+                    for &(b, _) in &asm.goto_labels {
+                        f(b);
+                    }
+                }
+                if let Some(b) = extra.landing_pad {
+                    f(b);
+                }
+            }
+        }
+
+        /// Mutably visit every control-flow target block this instruction names.
+        pub(in crate::ir) fn visit_control_targets_mut(
+            &mut self,
+            mut f: impl FnMut(&mut BasicBlockId),
+        ) {
+            if let InsnPayload::Branch { bb_true, bb_false } = &mut self.payload {
+                if let Some(mut b) = bb_true.get() {
+                    f(&mut b);
+                    *bb_true = OptBlock::from_opt(Some(b));
+                }
+                if let Some(mut b) = bb_false.get() {
+                    f(&mut b);
+                    *bb_false = OptBlock::from_opt(Some(b));
+                }
+            }
+            if let Some(extra) = self.extra.as_deref_mut() {
+                for (_, _, b) in &mut extra.switch_cases {
+                    f(b);
+                }
+                if let Some(b) = &mut extra.switch_default {
+                    f(b);
+                }
+                if let Some(asm) = extra.asm_data.as_deref_mut() {
+                    for (b, _) in &mut asm.goto_labels {
+                        f(b);
+                    }
+                }
+                if let Some(b) = &mut extra.landing_pad {
+                    f(b);
+                }
+            }
+        }
     }
 }
 
-/// An IR instruction
-#[derive(Debug, Clone)]
-pub struct Instruction {
-    /// Opcode
-    pub op: Opcode,
-    /// Result pseudo (target)
-    pub target: Option<PseudoId>,
-    /// Source operands
-    pub src: Vec<PseudoId>,
-    /// Type of the result (interned TypeId)
-    pub typ: Option<TypeId>,
-    /// For branches: true target
-    pub bb_true: Option<BasicBlockId>,
-    /// For conditional branches: false target
-    pub bb_false: Option<BasicBlockId>,
-    /// For memory ops: offset, read by a backend through
-    /// [`Instruction::displacement`]. For `FrameAddress`/`ReturnAddress`: the
-    /// level, read through [`Instruction::frame_level`].
-    pub offset: i64,
-    /// For phi nodes: list of (bb, pseudo) pairs
-    pub phi_list: Vec<(BasicBlockId, PseudoId)>,
-    /// Width of the result -- for every opcode.
-    pub size: Bits,
-    /// Width of the operands, for an opcode whose operands are of another
-    /// type than its result ([`Opcode::reads_another_type`]); zero otherwise.
-    /// Read it through [`Instruction::operand_width`].
-    pub src_size: Bits,
-    /// Source type for conversion operations (interned TypeId)
-    pub src_typ: Option<TypeId>,
-    /// Source position for debug info
-    pub pos: Option<Position>,
-    /// For `Load` and `Store`: the object being accessed is `volatile`, so the
-    /// access itself is observable behaviour (C17 5.1.2.3p6) and no pass may
-    /// delete, merge, move or fold it.
-    ///
-    /// The qualifier lives on the *access*, not on the variable, because for
-    /// `volatile int *p` there is no variable to ask: `p` is an ordinary
-    /// pointer and `*p` is the volatile object. `LocalVar::is_volatile` and
-    /// `memloc::GlobalFacts::is_volatile` answer only for a named object, so
-    /// DCE saw nothing to stop it and deleted every discarded `volatile` read
-    /// from `-O1` up. Ask through [`Instruction::is_volatile_access`].
-    ///
-    /// Set for every access the linearizer emits, from the type it is
-    /// accessing, in `Linearizer::mark_volatile_access`.
-    pub is_volatile: bool,
-    /// For `Load` and `Store`: the address space of the object accessed --
-    /// x86-64's `__seg_fs`/`__seg_gs`, which the backend reaches through
-    /// the segment register. Set with [`Instruction::with_access`], which
-    /// marks such an access volatile too: what a segment base points to is
-    /// memory no pass can see.
-    pub addr_space: AddressSpace,
-    /// The fields only calls, switches, `asm` and atomics use, in one box
-    /// that every other instruction leaves empty. Read them through
-    /// [`Instruction::extra`] and set them through [`Instruction::extra_mut`].
-    pub extra: Option<Box<InsnExtra>>,
-}
+pub use insn_repr::Instruction;
 
 /// The fields of an [`Instruction`] that only a few opcodes use.
 ///
@@ -2037,6 +2698,9 @@ pub struct Instruction {
 /// several times the size of the ones that need them.
 #[derive(Debug, Clone, Default)]
 pub struct InsnExtra {
+    /// For phi nodes: list of `(bb, pseudo)` incoming pairs. For `PhiSource`:
+    /// single-element back-pointer `(phi_bb, phi_target)`.
+    pub phi_list: Vec<(BasicBlockId, PseudoId)>,
     /// FENV_ACCESS makes the exception flags observable even for dead results.
     pub preserve_fp: bool,
     /// For calls: function name or pseudo
@@ -2118,6 +2782,7 @@ pub struct InsnExtra {
 
 /// What an instruction with no extra fields answers: every one empty.
 static NO_EXTRA: InsnExtra = InsnExtra {
+    phi_list: Vec::new(),
     preserve_fp: false,
     func_name: None,
     switch_cases: Vec::new(),
@@ -2144,35 +2809,68 @@ static NO_EXTRA: InsnExtra = InsnExtra {
     shuffle: None,
 };
 
-impl Default for Instruction {
-    fn default() -> Self {
-        Self {
-            op: Opcode::Nop,
-            target: None,
-            src: Vec::new(),
-            typ: None,
-            bb_true: None,
-            bb_false: None,
-            offset: 0,
-            phi_list: Vec::new(),
-            size: Bits::new(0),
-            src_size: Bits::new(0),
-            src_typ: None,
-            pos: None,
-            is_volatile: false,
-            addr_space: AddressSpace::Generic,
-            extra: None,
+/// How a `Load` or `Store` reaches the object it accesses, as the
+/// object's type says: whether the object is `volatile`, and which address
+/// space it is in. A site whose access is of another type than the object's
+/// -- a bit-field's storage unit, an integer chunk of a struct -- says so
+/// with [`Instruction::with_access`], since nothing downstream can read the
+/// qualifiers back off the chunk's own type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Access {
+    pub volatile: bool,
+    pub space: AddressSpace,
+}
+
+impl Access {
+    /// The access to an object of type `typ`.
+    pub fn of(types: &TypeTable, typ: TypeId) -> Self {
+        Access {
+            volatile: types.contains_volatile(typ),
+            space: types.address_space(typ),
         }
+    }
+
+    /// Is the access through a segment register?
+    pub fn in_segment(self) -> bool {
+        self.space != AddressSpace::Generic
+    }
+
+    /// Must the access stay exactly as written? A volatile one must, and
+    /// so must one through a segment, whose memory no pass can model.
+    pub fn observable(self) -> bool {
+        self.volatile || self.in_segment()
     }
 }
 
 impl Instruction {
+    /// Phi incoming `(pred_block, pseudo)` list (empty for non-phi instructions).
+    #[inline]
+    pub fn phi_list(&self) -> &[(BasicBlockId, PseudoId)] {
+        &self.extra().phi_list
+    }
+
+    /// Mutable access to the phi incoming list (allocates `InsnExtra` if absent).
+    #[inline]
+    pub fn phi_list_mut(&mut self) -> &mut Vec<(BasicBlockId, PseudoId)> {
+        &mut self.extra_mut().phi_list
+    }
+
+    /// Clear `phi_list` without allocating `InsnExtra` if none exists.
+    #[inline]
+    pub fn clear_phi_list(&mut self) {
+        if let Some(extra) = self.extra.as_deref_mut() {
+            extra.phi_list.clear();
+        }
+    }
+
     /// The fields only a few opcodes use; all empty unless set.
+    #[inline]
     pub fn extra(&self) -> &InsnExtra {
         self.extra.as_deref().unwrap_or(&NO_EXTRA)
     }
 
     /// The fields only a few opcodes use, for setting.
+    #[inline]
     pub fn extra_mut(&mut self) -> &mut InsnExtra {
         self.extra.get_or_insert_with(Default::default)
     }
@@ -2186,10 +2884,9 @@ impl Instruction {
     }
 
     pub fn new(op: Opcode) -> Self {
-        Self {
-            op,
-            ..Default::default()
-        }
+        let mut insn = Self::default();
+        insn.op = op;
+        insn
     }
 
     /// The builtin by which this instruction names its function's caller's
@@ -2226,7 +2923,7 @@ impl Instruction {
 
     /// Set the target
     pub fn with_target(mut self, target: PseudoId) -> Self {
-        self.target = Some(target);
+        self.set_target(Some(target));
         self
     }
 
@@ -2238,13 +2935,13 @@ impl Instruction {
 
     /// Set src1 and src2 (for binary ops)
     pub fn with_src2(mut self, src1: PseudoId, src2: PseudoId) -> Self {
-        self.src = vec![src1, src2];
+        self.src = SmallOps::from([src1, src2]);
         self
     }
 
     /// Set src1, src2, src3 (for ternary ops like select)
     pub fn with_src3(mut self, src1: PseudoId, src2: PseudoId, src3: PseudoId) -> Self {
-        self.src = vec![src1, src2, src3];
+        self.src = SmallOps::from([src1, src2, src3]);
         self
     }
 
@@ -2292,32 +2989,32 @@ impl Instruction {
 
     /// Set the type (caller should also call with_size if needed)
     pub fn with_type(mut self, typ: TypeId) -> Self {
-        self.typ = Some(typ);
+        self.set_typ(Some(typ));
         self
     }
 
     /// Set type and size together (convenience for callers with TypeTable access)
     pub fn with_type_and_size(mut self, typ: TypeId, size: Bits) -> Self {
-        self.typ = Some(typ);
+        self.set_typ(Some(typ));
         self.size = size;
         self
     }
 
     /// Set the true branch target
     pub fn with_bb_true(mut self, bb: BasicBlockId) -> Self {
-        self.bb_true = Some(bb);
+        self.set_bb_true(Some(bb));
         self
     }
 
     /// Set the false branch target
     pub fn with_bb_false(mut self, bb: BasicBlockId) -> Self {
-        self.bb_false = Some(bb);
+        self.set_bb_false(Some(bb));
         self
     }
 
     /// Set memory offset
     pub fn with_offset(mut self, offset: i64) -> Self {
-        self.offset = offset;
+        self.set_offset(offset);
         self
     }
 
@@ -2532,9 +3229,10 @@ impl Instruction {
     /// model reads as an escape rather than as nothing.
     ///
     /// If a field that can hold a `PseudoId` is ever added to `Instruction`,
-    /// it must be added to `mention_slots`, which this walks, or an address
-    /// escapes invisibly. The one field left out is `lifetime_of`: a
-    /// lifetime marker is out of band, and is not a mention of its local.
+    /// it must be added to both [`Self::mentioned`] and
+    /// [`Self::for_each_pseudo_mut`], or an address escapes invisibly. The one
+    /// field left out is `lifetime_of`: a lifetime marker is out of band, and
+    /// is not a mention of its local.
     pub fn mentions(&self, id: PseudoId) -> bool {
         self.mentioned().any(|p| p == id)
     }
@@ -2544,7 +3242,23 @@ impl Instruction {
     /// time. For a pass that needs the answer for every symbol at once, which
     /// asking `mentions` per symbol per instruction makes quadratic.
     pub fn mentioned(&self) -> impl Iterator<Item = PseudoId> + '_ {
-        mention_slots!(self).copied()
+        let extra = self.extra.as_deref();
+        self.target()
+            .into_iter()
+            .chain(self.src.iter().copied())
+            .chain(extra.and_then(|e| e.indirect_target))
+            .chain(
+                extra
+                    .into_iter()
+                    .flat_map(|e| e.phi_list.iter().map(|&(_, p)| p)),
+            )
+            .chain(
+                extra
+                    .and_then(|e| e.asm_data.as_deref())
+                    .into_iter()
+                    .flat_map(|d| d.outputs.iter().chain(&d.inputs))
+                    .map(|c| c.pseudo),
+            )
     }
 
     /// Rewrite every pseudo this instruction names: each slot
@@ -2552,12 +3266,31 @@ impl Instruction {
     /// `LifetimeEnd` names.
     ///
     /// That last one is the only `PseudoId` field `mentioned` leaves out (see
-    /// [`Self::mentions`]), but renaming the local renames it too. Built on
-    /// the same slot walk as `mentioned`, so the two cannot drift apart.
+    /// [`Self::mentions`]), but renaming the local renames it too. Keep this
+    /// slot order in sync with [`Self::mentioned`].
     pub fn for_each_pseudo_mut(&mut self, mut f: impl FnMut(&mut PseudoId)) {
-        mention_slots!(self, mut).for_each(&mut f);
+        if let Some(mut t) = self.target() {
+            f(&mut t);
+            self.set_target(Some(t));
+        }
+        for s in self.src.iter_mut() {
+            f(s);
+        }
         if let Some(extra) = self.extra.as_deref_mut() {
-            extra.lifetime_of.iter_mut().for_each(f);
+            if let Some(p) = &mut extra.indirect_target {
+                f(p);
+            }
+            for (_, p) in &mut extra.phi_list {
+                f(p);
+            }
+            if let Some(asm) = extra.asm_data.as_deref_mut() {
+                for c in asm.outputs.iter_mut().chain(&mut asm.inputs) {
+                    f(&mut c.pseudo);
+                }
+            }
+            if let Some(p) = &mut extra.lifetime_of {
+                f(p);
+            }
         }
     }
 
@@ -2632,17 +3365,15 @@ impl Instruction {
         default: Option<BasicBlockId>,
         size: Bits,
     ) -> Self {
-        Self {
-            op: Opcode::Switch,
-            src: vec![value],
-            size,
-            extra: Some(Box::new(InsnExtra {
-                switch_cases: cases,
-                switch_default: default,
-                ..Default::default()
-            })),
+        let mut insn = Self::new(Opcode::Switch);
+        insn.src = SmallOps::from([value]);
+        insn.size = size;
+        insn.extra = Some(Box::new(InsnExtra {
+            switch_cases: cases,
+            switch_default: default,
             ..Default::default()
-        }
+        }));
+        insn
     }
 
     /// Create a binary operation
@@ -2687,8 +3418,8 @@ impl Instruction {
             .with_target(target)
             .with_src2(lhs, rhs)
             .with_type_and_size(result.0, result.1);
-        insn.src_typ = Some(operand.0);
-        insn.src_size = operand.1;
+        insn.set_src_typ(Some(operand.0));
+        insn.set_src_size(operand.1);
         insn
     }
 
@@ -2721,9 +3452,9 @@ impl Instruction {
     /// `typ` for every other.
     pub fn operand_type(&self) -> Option<TypeId> {
         if self.op.reads_another_type() {
-            self.src_typ
+            self.src_typ()
         } else {
-            self.typ
+            self.typ()
         }
     }
 
@@ -2735,7 +3466,7 @@ impl Instruction {
         match self.op.fp_raise() {
             FpRaise::Never => false,
             FpRaise::May => true,
-            FpRaise::Conversion => match (self.src_typ, self.typ) {
+            FpRaise::Conversion => match (self.src_typ(), self.typ()) {
                 (Some(from), Some(to)) => conversion_raises_fp(types, from, to),
                 _ => true,
             },
@@ -2745,7 +3476,7 @@ impl Instruction {
     /// The width of this instruction's operands; see [`Self::operand_type`].
     pub fn operand_width(&self) -> Bits {
         if self.op.reads_another_type() {
-            self.src_size
+            self.src_size()
         } else {
             self.size
         }
@@ -2754,7 +3485,7 @@ impl Instruction {
     /// Operation register width in bits: the instruction's result type width
     /// (falling back to `self.size`), clamped up to at least 32 bits (ISEL-9).
     pub fn op_width(&self, types: &crate::types::TypeTable) -> Bits {
-        self.typ
+        self.typ()
             .map_or(self.size, |t| types.value_bits(t))
             .max(Bits::new(32))
     }
@@ -2786,7 +3517,7 @@ impl Instruction {
             self.op,
             Opcode::FrameAddress | Opcode::ReturnAddress
         ));
-        self.offset as u32
+        self.offset() as u32
     }
 
     /// A memory access's offset as the machine displacement it becomes.
@@ -2801,7 +3532,7 @@ impl Instruction {
     /// added to is computed in.
     pub fn displacement(&self) -> i64 {
         debug_assert!(self.op.addresses_memory());
-        let disp = i32::try_from(self.offset)
+        let disp = i32::try_from(self.offset())
             .expect("a memory access offset past i32 reached a backend; Linearizer::emit folds it");
         i64::from(disp)
     }
@@ -2834,9 +3565,9 @@ impl Instruction {
             .with_func(func)
             .with_type_and_size(ret_type, ret_size);
         if let Some(t) = target {
-            insn.target = Some(t);
+            insn.set_target(Some(t));
         }
-        insn.src = args;
+        insn.src = SmallOps::from(args);
         insn.extra_mut().arg_types = arg_types;
         insn
     }
@@ -2931,7 +3662,7 @@ impl Instruction {
     /// `phi_list` (a phi's incoming pairs, or nothing) is no back-pointer.
     pub fn phi_source_dest(&self) -> Option<(BasicBlockId, PseudoId)> {
         if self.op == Opcode::PhiSource {
-            self.phi_list.first().copied()
+            self.phi_list().first().copied()
         } else {
             None
         }
@@ -2955,14 +3686,12 @@ impl Instruction {
 
     /// Create an inline assembly instruction
     pub fn asm(data: AsmData) -> Self {
-        Self {
-            op: Opcode::Asm,
-            extra: Some(Box::new(InsnExtra {
-                asm_data: Some(Box::new(data)),
-                ..Default::default()
-            })),
+        let mut insn = Self::new(Opcode::Asm);
+        insn.extra = Some(Box::new(InsnExtra {
+            asm_data: Some(Box::new(data)),
             ..Default::default()
-        }
+        }));
+        insn
     }
 
     /// The ABI classification of this call's or return's value, when the
@@ -3088,18 +3817,16 @@ impl fmt::Display for InstructionDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (ctx, this) = (self.ctx, self.insn);
         // Format: target = op src1, src2
-        if let Some(target) = &self.insn.target {
+        if let Some(target) = this.target() {
             write!(f, "{} = ", target)?;
         }
 
-        write!(f, "{}", self.insn.op.name())?;
+        write!(f, "{}", this.op.name())?;
 
         // Size suffix (for conversions, show src_size→size)
-        if this.src_size > Bits::new(0)
-            && this.src_size != this.size
-            && this.op.reads_another_type()
-        {
-            write!(f, ".{}to{}", this.src_size, this.size)?;
+        let src_size = this.src_size();
+        if src_size > Bits::new(0) && src_size != this.size && this.op.reads_another_type() {
+            write!(f, ".{}to{}", src_size, this.size)?;
         } else if this.size > Bits::new(0) {
             write!(f, ".{}", this.size)?;
         }
@@ -3107,7 +3834,7 @@ impl fmt::Display for InstructionDisplay<'_> {
         // Operands depend on opcode
         match this.op {
             Opcode::Br => {
-                if let Some(bb) = &this.bb_true {
+                if let Some(bb) = this.bb_true() {
                     write!(f, " {}", bb)?;
                 }
             }
@@ -3115,22 +3842,22 @@ impl fmt::Display for InstructionDisplay<'_> {
                 if let Some(cond) = this.src.first() {
                     write!(f, " {}", ctx.pseudo(*cond))?;
                 }
-                if let Some(bb) = &this.bb_true {
+                if let Some(bb) = this.bb_true() {
                     write!(f, ", {}", bb)?;
                 }
-                if let Some(bb) = &this.bb_false {
+                if let Some(bb) = this.bb_false() {
                     write!(f, ", {}", bb)?;
                 }
             }
             // The constant is in the *target*, which is the whole reason this
             // printer takes the pseudo table.
             Opcode::SetVal => {
-                if let Some(v) = this.target.and_then(|t| ctx.target_const(t)) {
+                if let Some(v) = this.target().and_then(|t| ctx.target_const(t)) {
                     write!(f, " {}", v)?;
                 }
             }
             Opcode::Phi => {
-                for (i, (bb, pseudo)) in this.phi_list.iter().enumerate() {
+                for (i, (bb, pseudo)) in this.phi_list().iter().enumerate() {
                     if i > 0 {
                         write!(f, ",")?;
                     }
@@ -3230,8 +3957,8 @@ impl fmt::Display for InstructionDisplay<'_> {
                     }
                     write!(f, "{}", ctx.pseudo(*src))?;
                 }
-                if this.offset != 0 {
-                    write!(f, " + {}", this.offset)?;
+                if this.offset() != 0 {
+                    write!(f, " + {}", this.offset())?;
                 }
                 if this.is_volatile {
                     write!(f, " volatile")?;
@@ -3265,10 +3992,10 @@ pub struct BasicBlock {
     pub id: BasicBlockId,
     /// Instructions in this block
     pub insns: Vec<Instruction>,
-    /// Predecessor blocks (CFG)
-    pub parents: Vec<BasicBlockId>,
-    /// Successor blocks (CFG)
-    pub children: Vec<BasicBlockId>,
+    /// Predecessor blocks (CFG; up to 4 stored inline)
+    pub parents: BlockList,
+    /// Successor blocks (CFG; up to 4 stored inline)
+    pub children: BlockList,
     /// Optional label name
     pub label: Option<String>,
     /// This block's address is taken by `&&label`, so it must be emitted even
@@ -3283,8 +4010,8 @@ impl Default for BasicBlock {
         Self {
             id: BasicBlockId(0),
             insns: Vec::new(),
-            parents: Vec::new(),
-            children: Vec::new(),
+            parents: BlockList::new(),
+            children: BlockList::new(),
             label: None,
             addr_taken: false,
         }
@@ -3627,11 +4354,18 @@ pub struct Function {
     pub sret: Option<PseudoId>,
     /// Which structural phase this function's IR is currently in.
     pub form: IrForm,
-    /// Block ID -> index in `blocks` vec (O(1) lookup)
-    block_idx: HashMap<BasicBlockId, usize>,
-    /// Pseudo ID -> index in `pseudos` vec (O(1) lookup)
-    pseudo_idx: HashMap<PseudoId, usize>,
+    /// Block ID -> index in `blocks` vec (dense O(1) lookup, `u32::MAX` = absent).
+    block_idx: Vec<u32>,
+    /// Pseudo ID -> index in `pseudos` vec (dense O(1) lookup, `u32::MAX` = absent).
+    pseudo_idx: Vec<u32>,
+    /// Monotonic counter incremented on every CFG structure mutation.
+    cfg_epoch: u64,
+    /// Lazily populated dominator tree paired with the `cfg_epoch` it was built for.
+    dom_cache: Option<(u64, dominate::DomTree)>,
 }
+
+/// Sentinel for an absent slot in dense ID-to-index tables.
+const ABSENT_IDX: u32 = u32::MAX;
 
 impl Default for Function {
     fn default() -> Self {
@@ -3679,8 +4413,10 @@ impl Default for Function {
             ret_is_address: false,
             sret: None,
             form: IrForm::Ssa,
-            block_idx: HashMap::new(),
-            pseudo_idx: HashMap::new(),
+            block_idx: Vec::new(),
+            pseudo_idx: Vec::new(),
+            cfg_epoch: 1,
+            dom_cache: None,
         }
     }
 }
@@ -3723,35 +4459,99 @@ impl Function {
         self.params.push((name.into(), typ));
     }
 
+    /// Record a CFG mutation and drop any cached dominator tree.
+    #[inline]
+    pub fn bump_cfg_epoch(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+        if self.cfg_epoch == 0 {
+            self.cfg_epoch = 1;
+        }
+        self.dom_cache = None;
+    }
+
+    /// Current CFG epoch counter.
+    #[inline]
+    pub fn cfg_epoch(&self) -> u64 {
+        self.cfg_epoch
+    }
+
+    /// Return the cached dominator tree if it matches the current `cfg_epoch`.
+    #[inline]
+    pub fn cached_domtree(&self) -> Option<&dominate::DomTree> {
+        self.dom_cache
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == self.cfg_epoch)
+            .map(|(_, dom)| dom)
+    }
+
+    /// Build (if stale or absent) and return the cached dominator tree.
+    pub fn ensure_domtree(&mut self) -> &dominate::DomTree {
+        let stale = self
+            .dom_cache
+            .as_ref()
+            .is_none_or(|(epoch, _)| *epoch != self.cfg_epoch);
+        if stale {
+            let dom = dominate::domtree_build(self);
+            self.dom_cache = Some((self.cfg_epoch, dom));
+        }
+        &self.dom_cache.as_ref().expect("domtree cache populated").1
+    }
+
+    /// Store a dominator tree built at `epoch`, if the CFG has not moved since.
+    pub(crate) fn store_domtree(&mut self, epoch: u64, dom: dominate::DomTree) {
+        if epoch == self.cfg_epoch {
+            self.dom_cache = Some((epoch, dom));
+        }
+    }
+
+    #[inline]
+    fn set_dense_idx(table: &mut Vec<u32>, raw_id: u32, idx: usize) {
+        let id = raw_id as usize;
+        if id >= table.len() {
+            table.resize(id + 1, ABSENT_IDX);
+        }
+        table[id] = u32::try_from(idx).expect("IR table index exceeds u32::MAX");
+    }
+
+    #[inline]
+    fn get_dense_idx(table: &[u32], raw_id: u32) -> Option<usize> {
+        table
+            .get(raw_id as usize)
+            .copied()
+            .filter(|&i| i != ABSENT_IDX)
+            .map(|i| i as usize)
+    }
+
     /// Add a basic block
     pub fn add_block(&mut self, block: BasicBlock) {
         let idx = self.blocks.len();
-        self.block_idx.insert(block.id, idx);
+        Self::set_dense_idx(&mut self.block_idx, block.id.0, idx);
         self.blocks.push(block);
+        self.bump_cfg_epoch();
     }
 
     /// Where `id` sits in `blocks`.
     ///
     /// For a pass that needs the *index* rather than the block -- to index
     /// `blocks` again later, or to avoid re-borrowing. Answered from the same
-    /// map `get_block` uses, so a linear scan is never the right way to find
-    /// one: a pass that scans per edge is quadratic on a large function.
+    /// dense table `get_block` uses, so a linear scan is never the right way
+    /// to find one: a pass that scans per edge is quadratic on a large function.
+    #[inline]
     pub fn block_index(&self, id: BasicBlockId) -> Option<usize> {
-        self.block_idx.get(&id).copied()
+        Self::get_dense_idx(&self.block_idx, id.0)
     }
 
     /// Get a block by ID
+    #[inline]
     pub fn get_block(&self, id: BasicBlockId) -> Option<&BasicBlock> {
-        self.block_idx
-            .get(&id)
-            .and_then(|&idx| self.blocks.get(idx))
+        self.block_index(id).and_then(|idx| self.blocks.get(idx))
     }
 
     /// Get a mutable block by ID
+    #[inline]
     pub fn get_block_mut(&mut self, id: BasicBlockId) -> Option<&mut BasicBlock> {
-        self.block_idx
-            .get(&id)
-            .and_then(|&idx| self.blocks.get_mut(idx))
+        self.block_index(id)
+            .and_then(|idx| self.blocks.get_mut(idx))
     }
 
     /// Drop every `Nop`: they hold nothing (`Instruction::kill` resets the
@@ -3765,13 +4565,14 @@ impl Function {
     /// Add a pseudo for tracking
     pub fn add_pseudo(&mut self, pseudo: Pseudo) {
         let idx = self.pseudos.len();
-        self.pseudo_idx.insert(pseudo.id, idx);
+        Self::set_dense_idx(&mut self.pseudo_idx, pseudo.id.0, idx);
         self.pseudos.push(pseudo);
     }
 
     /// Is a pseudo with this id registered?
+    #[inline]
     pub fn has_pseudo(&self, id: PseudoId) -> bool {
-        self.pseudo_idx.contains_key(&id)
+        Self::get_dense_idx(&self.pseudo_idx, id.0).is_some()
     }
 
     /// Register `pseudo`, overwriting any pseudo with the same id where it
@@ -3780,18 +4581,24 @@ impl Function {
     /// Removing the old one and appending the new one shifted every later
     /// pseudo down a position under an index nobody rebuilt.
     pub fn replace_pseudo(&mut self, pseudo: Pseudo) {
-        match self.pseudo_idx.get(&pseudo.id) {
-            Some(&idx) => self.pseudos[idx] = pseudo,
+        match Self::get_dense_idx(&self.pseudo_idx, pseudo.id.0) {
+            Some(idx) => self.pseudos[idx] = pseudo,
             None => self.add_pseudo(pseudo),
         }
     }
 
     /// Rebuild block index after bulk mutation of `self.blocks`
     pub fn rebuild_block_idx(&mut self) {
+        let max_id = self.blocks.iter().map(|b| b.id.0).max();
         self.block_idx.clear();
-        for (idx, block) in self.blocks.iter().enumerate() {
-            self.block_idx.insert(block.id, idx);
+        if let Some(max) = max_id {
+            self.block_idx.resize(max as usize + 1, ABSENT_IDX);
+            for (idx, block) in self.blocks.iter().enumerate() {
+                self.block_idx[block.id.0 as usize] =
+                    u32::try_from(idx).expect("block index exceeds u32::MAX");
+            }
         }
+        self.bump_cfg_epoch();
     }
 
     /// Rebuild the pseudo index after bulk mutation of `self.pseudos`.
@@ -3799,9 +4606,14 @@ impl Function {
     /// `pseudo_idx` maps an id to a *position*, so removing any element
     /// invalidates every later entry, not just the removed one.
     pub fn rebuild_pseudo_idx(&mut self) {
+        let max_id = self.pseudos.iter().map(|p| p.id.0).max();
         self.pseudo_idx.clear();
-        for (idx, pseudo) in self.pseudos.iter().enumerate() {
-            self.pseudo_idx.insert(pseudo.id, idx);
+        if let Some(max) = max_id {
+            self.pseudo_idx.resize(max as usize + 1, ABSENT_IDX);
+            for (idx, pseudo) in self.pseudos.iter().enumerate() {
+                self.pseudo_idx[pseudo.id.0 as usize] =
+                    u32::try_from(idx).expect("pseudo index exceeds u32::MAX");
+            }
         }
     }
 
@@ -4015,7 +4827,7 @@ impl Function {
             ConstValue::Int(v) => PseudoKind::Val(v),
             ConstValue::Float(v) => PseudoKind::FVal(v),
         };
-        match self.pseudo_idx.get(&id).copied() {
+        match Self::get_dense_idx(&self.pseudo_idx, id.0) {
             Some(idx) => match self.pseudos.get_mut(idx) {
                 Some(p) => p.kind = kind,
                 None => return false,
@@ -4039,10 +4851,9 @@ impl Function {
     }
 
     /// Get a pseudo by its ID
+    #[inline]
     pub fn get_pseudo(&self, id: PseudoId) -> Option<&Pseudo> {
-        self.pseudo_idx
-            .get(&id)
-            .and_then(|&idx| self.pseudos.get(idx))
+        Self::get_dense_idx(&self.pseudo_idx, id.0).and_then(|idx| self.pseudos.get(idx))
     }
 
     /// Get the constant integer value of a pseudo, if it is a Val.
@@ -5555,8 +6366,8 @@ mod tests {
             x86.float_id,
             Bits::new(32),
         );
-        narrow.src_typ = Some(x86.double_id);
-        narrow.src_size = Bits::new(64);
+        narrow.set_src_typ(Some(x86.double_id));
+        narrow.set_src_size(Bits::new(64));
         assert!(narrow.may_raise_fp_exception(&x86));
         let mut widen = Instruction::unop(
             Opcode::FCvtF,
@@ -5565,10 +6376,10 @@ mod tests {
             x86.double_id,
             Bits::new(64),
         );
-        widen.src_typ = Some(x86.float_id);
-        widen.src_size = Bits::new(32);
+        widen.set_src_typ(Some(x86.float_id));
+        widen.set_src_size(Bits::new(32));
         assert!(!widen.may_raise_fp_exception(&x86));
-        widen.src_typ = None;
+        widen.set_src_typ(None);
         assert!(
             widen.may_raise_fp_exception(&x86),
             "no source type: assume it raises"
@@ -5729,7 +6540,7 @@ mod tests {
             Bits::new(32),
         );
         assert_eq!(insn.op, Opcode::Add);
-        assert_eq!(insn.target, Some(PseudoId(3)));
+        assert_eq!(insn.target(), Some(PseudoId(3)));
         assert_eq!(insn.src.len(), 2);
     }
 
@@ -5824,13 +6635,13 @@ mod tests {
     fn test_branch_instruction() {
         let br = Instruction::br(BasicBlockId(1));
         assert_eq!(br.op, Opcode::Br);
-        assert_eq!(br.bb_true, Some(BasicBlockId(1)));
+        assert_eq!(br.bb_true(), Some(BasicBlockId(1)));
 
         let cbr = Instruction::cbr(PseudoId(0), BasicBlockId(1), BasicBlockId(2));
         assert_eq!(cbr.op, Opcode::Cbr);
         assert_eq!(cbr.src.len(), 1);
-        assert_eq!(cbr.bb_true, Some(BasicBlockId(1)));
-        assert_eq!(cbr.bb_false, Some(BasicBlockId(2)));
+        assert_eq!(cbr.bb_true(), Some(BasicBlockId(1)));
+        assert_eq!(cbr.bb_false(), Some(BasicBlockId(2)));
     }
 
     #[test]
@@ -5876,7 +6687,7 @@ mod tests {
 
         let load = Instruction::load(PseudoId(1), PseudoId(2), 8, types.int_id, Bits::new(32));
         assert_eq!(load.op, Opcode::Load);
-        assert_eq!(load.offset, 8);
+        assert_eq!(load.offset(), 8);
 
         let store = Instruction::store(PseudoId(1), PseudoId(2), 0, types.int_id, Bits::new(32));
         assert_eq!(store.op, Opcode::Store);
@@ -6146,7 +6957,103 @@ mod tests {
     fn test_an_instruction_keeps_its_rare_fields_out_of_line() {
         let size = std::mem::size_of::<Instruction>();
         eprintln!("size_of::<Instruction>() = {size}");
-        assert!(size <= 128, "{size}");
+        assert!(size <= 64, "{size}");
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size, 64, "{size}");
+    }
+
+    #[test]
+    fn test_small_ops_inline_and_heap_transitions() {
+        let mut ops = SmallOps::new();
+        assert!(ops.is_empty());
+        assert!(ops.is_inline());
+
+        ops.push(PseudoId(1));
+        ops.push(PseudoId(2));
+        ops.push(PseudoId(3));
+        assert!(ops.is_inline());
+        assert_eq!(ops.as_slice(), &[PseudoId(1), PseudoId(2), PseudoId(3)]);
+
+        // 4th operand spills to heap cleanly.
+        ops.push(PseudoId(4));
+        assert!(!ops.is_inline());
+        assert_eq!(
+            ops.as_slice(),
+            &[PseudoId(1), PseudoId(2), PseudoId(3), PseudoId(4)]
+        );
+
+        assert_eq!(ops.remove(1), PseudoId(2));
+        ops.insert(1, PseudoId(9));
+        ops.retain(|p| p.0 != 3);
+        assert_eq!(ops.as_slice(), &[PseudoId(1), PseudoId(9), PseudoId(4)]);
+        assert_eq!(ops.pop(), Some(PseudoId(4)));
+        ops.truncate(1);
+        assert_eq!(ops.as_slice(), &[PseudoId(1)]);
+
+        // A Heap-backed SmallOps shrunk to <= 3 elements must equal an Inline
+        // SmallOps with the same slice (matching Hash).
+        let fresh_one = SmallOps::from([PseudoId(1)]);
+        assert!(!ops.is_inline() && fresh_one.is_inline());
+        assert_eq!(ops, fresh_one);
+
+        // Inline insert/remove/retain/pop/clear path: stale trailing slots must
+        // never affect PartialEq against a freshly built SmallOps.
+        let mut inline = SmallOps::from([PseudoId(10), PseudoId(20)]);
+        inline.insert(1, PseudoId(15));
+        assert!(inline.is_inline());
+        assert_eq!(
+            inline.as_slice(),
+            &[PseudoId(10), PseudoId(15), PseudoId(20)]
+        );
+        assert_eq!(inline.remove(1), PseudoId(15));
+        inline.retain(|p| p.0 >= 20);
+        assert_eq!(inline.as_slice(), &[PseudoId(20)]);
+        assert_eq!(inline, SmallOps::from([PseudoId(20)]));
+        inline.clear();
+        assert_eq!(inline, SmallOps::new());
+    }
+
+    #[test]
+    fn test_instruction_compact_sentinels_and_payloads() {
+        let mut insn = Instruction::new(Opcode::Load);
+        assert_eq!(insn.target(), None);
+        assert_eq!(insn.typ(), None);
+        assert_eq!(insn.offset(), 0);
+
+        // `Some(TypeId::INVALID)` (`u32::MAX`) must round-trip distinctly from `None`.
+        insn.set_typ(Some(TypeId::INVALID));
+        assert_eq!(insn.typ(), Some(TypeId::INVALID));
+        insn.set_typ(None);
+        assert_eq!(insn.typ(), None);
+
+        // Negative and full 64-bit offsets round-trip via split [u32; 2].
+        for off in [
+            0i64,
+            -1,
+            -4096,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            insn.set_offset(off);
+            assert_eq!(insn.offset(), off, "offset round-trip failed for {off}");
+        }
+
+        // Branch payload round-trip.
+        let mut br = Instruction::cbr(PseudoId(1), BasicBlockId(0), BasicBlockId(42));
+        assert_eq!(br.bb_true(), Some(BasicBlockId(0)));
+        assert_eq!(br.bb_false(), Some(BasicBlockId(42)));
+        br.set_bb_false(None);
+        assert_eq!(br.bb_true(), Some(BasicBlockId(0)));
+        assert_eq!(br.bb_false(), None);
+
+        // SrcType payload round-trip.
+        let mut conv = Instruction::new(Opcode::Zext);
+        conv.set_src_typ(Some(TypeId(0)));
+        conv.set_src_size(Bits::new(8));
+        assert_eq!(conv.src_typ(), Some(TypeId(0)));
+        assert_eq!(conv.src_size(), Bits::new(8));
     }
 
     #[test]
@@ -6452,7 +7359,7 @@ mod tests {
             Some(BasicBlockId(3)),
             Bits::new(32),
         );
-        assert!(insn.target.is_none());
+        assert!(insn.target().is_none());
         assert_eq!(insn.src.len(), 1);
         assert_eq!(insn.src[0], PseudoId(5));
         assert_eq!(insn.extra().switch_cases.len(), 2);
@@ -6479,16 +7386,16 @@ mod tests {
             types.int_id,
             Bits::new(32),
         );
-        insn.phi_list.push((BasicBlockId(0), PseudoId(10)));
+        insn.phi_list_mut().push((BasicBlockId(0), PseudoId(10)));
         assert_eq!(insn.op, Opcode::Add);
-        assert!(insn.target.is_some());
+        assert!(insn.target().is_some());
         assert!(!insn.src.is_empty());
-        assert!(!insn.phi_list.is_empty());
+        assert!(!insn.phi_list().is_empty());
         insn.kill();
         assert_eq!(insn.op, Opcode::Nop);
-        assert!(insn.target.is_none());
+        assert!(insn.target().is_none());
         assert!(insn.src.is_empty());
-        assert!(insn.phi_list.is_empty());
+        assert!(insn.phi_list().is_empty());
     }
 
     #[test]
@@ -6621,10 +7528,10 @@ mod tests {
         let mut src =
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
         assert_eq!(src.phi_source_dest(), None, "no back-pointer yet");
-        src.phi_list = vec![(BasicBlockId(3), PseudoId(2))];
+        *src.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(2))];
         assert_eq!(src.phi_source_dest(), Some((BasicBlockId(3), PseudoId(2))));
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(1), PseudoId(1))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(1))];
         assert_eq!(phi.phi_source_dest(), None, "a phi feeds nothing");
     }
 
@@ -6778,7 +7685,7 @@ mod tests {
         );
 
         assert_eq!(insn.op, Opcode::Call);
-        assert_eq!(insn.target, Some(PseudoId(2)));
+        assert_eq!(insn.target(), Some(PseudoId(2)));
         assert_eq!(insn.extra().func_name.as_deref(), Some("__divti3"));
         assert_eq!(insn.src.len(), 2);
         assert_eq!(insn.extra().arg_types.len(), 2);
@@ -6941,7 +7848,7 @@ mod tests {
             Bits::new(32),
         );
         call.for_each_use_mut(|p| p.0 += 100);
-        assert_eq!(call.target, Some(PseudoId(10)));
+        assert_eq!(call.target(), Some(PseudoId(10)));
         assert_eq!(
             call.uses().collect::<Vec<_>>(),
             vec![PseudoId(101), PseudoId(102), PseudoId(105)]
@@ -7041,14 +7948,14 @@ mod tests {
             AsmConstraint::new(PseudoId(pseudo), "r", Target::host().arch, Bits::new(64))
         };
         let mut insn = Instruction::new(op);
-        insn.target = Some(PseudoId(1));
-        insn.src = vec![PseudoId(2), PseudoId(3)];
-        insn.phi_list = vec![
+        insn.set_target(Some(PseudoId(1)));
+        insn.src = (vec![PseudoId(2), PseudoId(3)]).into();
+        *insn.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(4)),
             (BasicBlockId(2), PseudoId(5)),
         ];
-        insn.bb_true = Some(BasicBlockId(3));
-        insn.bb_false = Some(BasicBlockId(4));
+        insn.set_bb_true(Some(BasicBlockId(3)));
+        insn.set_bb_false(Some(BasicBlockId(4)));
         let extra = insn.extra_mut();
         extra.indirect_target = Some(PseudoId(6));
         extra.lifetime_of = Some(PseudoId(7));
@@ -7094,8 +8001,8 @@ mod tests {
 
         // No extra box: nothing to visit there, and none is allocated.
         let mut bare = Instruction::new(Opcode::Add);
-        bare.target = Some(PseudoId(1));
-        bare.src = vec![PseudoId(2)];
+        bare.set_target(Some(PseudoId(1)));
+        bare.src = (vec![PseudoId(2)]).into();
         let mut visited = Vec::new();
         bare.for_each_pseudo_mut(|p| visited.push(*p));
         assert_eq!(visited, [PseudoId(1), PseudoId(2)]);
@@ -7135,7 +8042,7 @@ mod tests {
                 [103, 104, 105, 106, 107, 108].map(BasicBlockId),
                 "{op:?}"
             );
-            let preds: Vec<BasicBlockId> = insn.phi_list.iter().map(|&(b, _)| b).collect();
+            let preds: Vec<BasicBlockId> = insn.phi_list().iter().map(|&(b, _)| b).collect();
             assert_eq!(preds, [101, 102].map(BasicBlockId), "{op:?}");
             assert_eq!((insn.size.get(), insn.pos.map(|p| p.line)), (64, Some(7)));
         }

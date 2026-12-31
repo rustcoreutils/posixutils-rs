@@ -166,7 +166,7 @@ impl X86_64CodeGen {
                 })
             })
             .collect();
-        let ret_type = insn.typ.unwrap_or(types.void_id);
+        let ret_type = insn.typ().unwrap_or(types.void_id);
         let pos = insn.pos.unwrap_or(self.base.func_pos);
         let layout = crate::abi::CallLayout::sysv_amd64(
             &param_types,
@@ -793,22 +793,22 @@ impl X86_64CodeGen {
     /// Extend a narrow (<32-bit) scalar integer return value in `%eax` to 32
     /// bits according to its C type's signedness.
     fn extend_narrow_return_rax(&mut self, insn: &Instruction, types: &TypeTable) {
-        self.extend_narrow_int_reg(Reg::Rax, insn.typ, types);
+        self.extend_narrow_int_reg(Reg::Rax, insn.typ(), types);
     }
 
     /// Handle call return value using ABI classification.
     pub(super) fn handle_call_return_value(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
         let dst_loc = self.get_location(target);
         let ret_size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
-        let ret_fmt = self.fp_format(insn.typ, ret_size, types);
+        let ret_fmt = self.fp_format(insn.typ(), ret_size, types);
 
         let abi_info = insn
             .extra()
@@ -833,7 +833,7 @@ impl X86_64CodeGen {
                 }
                 // Check for complex return (two SSE registers)
                 if classes.len() == 2 && classes.iter().all(|c| *c == RegClass::Sse) {
-                    let is_complex_result = insn.typ.is_some_and(|t| {
+                    let is_complex_result = insn.typ().is_some_and(|t| {
                         types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
@@ -847,7 +847,9 @@ impl X86_64CodeGen {
                 // A whole `__int128` in XMM0, as an `ms_abi` callee returns
                 // one: into the sixteen bytes of its slot.
                 if classes.as_slice() == [RegClass::Sse]
-                    && insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128)
+                    && insn
+                        .typ()
+                        .is_some_and(|t| types.kind(t) == TypeKind::Int128)
                 {
                     self.push_lir(X86Inst::MovFp {
                         size: FpFormat::Binary128,
@@ -862,7 +864,7 @@ impl X86_64CodeGen {
                     // `fp_format` sees a struct and answers `Double` -- so for
                     // one the class's size decides. A scalar keeps its own
                     // type's answer, which is the more precise one.
-                    let fmt = if insn.typ.is_some_and(|t| {
+                    let fmt = if insn.typ().is_some_and(|t| {
                         matches!(types.kind(t), TypeKind::Struct | TypeKind::Union)
                     }) {
                         FpFormat::for_sse_aggregate(*size_bits)
@@ -888,7 +890,7 @@ impl X86_64CodeGen {
                 // HFA returns (primarily AArch64, but handle for completeness)
                 // Complex types are similar - return in XMM0, XMM1
                 if *count == 2 {
-                    let is_complex_result = insn.typ.is_some_and(|t| {
+                    let is_complex_result = insn.typ().is_some_and(|t| {
                         types.is_complex_float(t) && complex_sse_regs(types, t) > 0
                     });
                     if is_complex_result {
@@ -922,14 +924,14 @@ impl X86_64CodeGen {
             }
             ArgClass::X87 { .. } => {
                 let is_complex_x87 = insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) == 0);
                 if is_complex_x87 {
                     // COMPLEX_X87: st(0) holds the real part and st(1) the
                     // imaginary one. `fstpt` pops, so storing st(0) brings the
                     // imaginary part to the top for the second store. Both
                     // must be popped or the x87 stack leaks across the call.
-                    let base = types.complex_base(insn.typ.unwrap());
+                    let base = types.complex_base(insn.typ().unwrap());
                     let imag_off = types.value_bits(base).bytes_exact() as i64;
                     let base_addr = self.address_of_pseudo(target);
                     self.push_lir(X86Inst::X87Store {
@@ -1003,7 +1005,7 @@ impl X86_64CodeGen {
     ///   - Real part in XMM0, imag part in XMM1
     ///   - Use two separate 64-bit stores
     fn handle_complex_return(&mut self, insn: &Instruction, dst_loc: &Loc, types: &TypeTable) {
-        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, insn.typ.unwrap());
+        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, insn.typ().unwrap());
 
         // float _Complex: packed in XMM0 (8 bytes total)
         // double _Complex: XMM0 (real) + XMM1 (imag)

@@ -1326,7 +1326,7 @@ pub fn error_count() -> u32 {
     ERROR_COUNT.get()
 }
 
-#[cfg(test)]
+/// How many warnings have been reported so far.
 pub fn warning_count() -> u32 {
     WARNING_COUNT.get()
 }

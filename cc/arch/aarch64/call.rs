@@ -1062,19 +1062,19 @@ impl Aarch64CodeGen {
     /// Extend a narrow (<32-bit) scalar integer return value in `w0` to 32
     /// bits according to its C type's signedness.
     fn extend_narrow_return_x0(&mut self, insn: &Instruction, types: &TypeTable) {
-        self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
+        self.extend_narrow_int_reg(Reg::X0, insn.typ(), types);
     }
 
     /// Handle call return value using ABI classification.
     pub(super) fn handle_call_return_value(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
         let dst_loc = self.get_location(target);
         let ret_size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
 
@@ -1094,7 +1094,8 @@ impl Aarch64CodeGen {
                     }
                     // Two SSE registers (could be HFA with 2 doubles)
                     if classes.iter().all(|c| *c == RegClass::Sse) {
-                        let is_complex_result = insn.typ.is_some_and(|t| types.is_complex_float(t));
+                        let is_complex_result =
+                            insn.typ().is_some_and(|t| types.is_complex_float(t));
                         if is_complex_result {
                             self.handle_complex_return(insn, &dst_loc, types);
                         } else {
@@ -1105,7 +1106,7 @@ impl Aarch64CodeGen {
                 }
                 // Single SSE return
                 if classes.first() == Some(&RegClass::Sse) {
-                    self.emit_fp_move_to_loc(VReg::V0, &dst_loc, insn.typ, ret_size, types);
+                    self.emit_fp_move_to_loc(VReg::V0, &dst_loc, insn.typ(), ret_size, types);
                     return;
                 }
                 // Integer return: normalize narrow sub-32-bit return in w0.
@@ -1117,7 +1118,7 @@ impl Aarch64CodeGen {
             }
             ArgClass::Hfa { count, base } => {
                 // HFA: values in V0-V3
-                let is_complex_result = insn.typ.is_some_and(|t| types.is_complex_float(t));
+                let is_complex_result = insn.typ().is_some_and(|t| types.is_complex_float(t));
                 if *count == 2 && is_complex_result {
                     self.handle_complex_return(insn, &dst_loc, types);
                     return;
@@ -1180,7 +1181,7 @@ impl Aarch64CodeGen {
 
     /// Handle complex return value (V0 + V1)
     fn handle_complex_return(&mut self, insn: &Instruction, dst_loc: &Loc, types: &TypeTable) {
-        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, insn.typ.unwrap());
+        let (fp_size, imag_offset) = complex_fp_info(types, &self.base.target, insn.typ().unwrap());
         match dst_loc {
             Loc::Stack(offset) => {
                 self.push_lir(Aarch64Inst::StrFp {

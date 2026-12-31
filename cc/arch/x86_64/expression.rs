@@ -21,11 +21,13 @@ use crate::units::Bits;
 impl X86_64CodeGen {
     pub(super) fn emit_binop(&mut self, insn: &Instruction, types: &TypeTable) {
         let size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
         debug_assert!(
-            !insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128),
+            !insn
+                .typ()
+                .is_some_and(|t| types.kind(t) == TypeKind::Int128),
             "128-bit {:?} must be lowered by arch::mapping before instruction selection",
             insn.op
         );
@@ -34,7 +36,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -168,7 +170,7 @@ impl X86_64CodeGen {
 
     pub(super) fn emit_unary_op(&mut self, insn: &Instruction, op: UnaryOp, types: &TypeTable) {
         let size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
         let op_size = OperandSize::from_bits(size);
@@ -176,7 +178,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -203,7 +205,7 @@ impl X86_64CodeGen {
 
     pub(super) fn emit_mul(&mut self, insn: &Instruction, types: &TypeTable) {
         let size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
         // The register allocator declares no fixed-register clobber for a
@@ -220,7 +222,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -262,7 +264,7 @@ impl X86_64CodeGen {
 
     pub(super) fn emit_div(&mut self, insn: &Instruction, types: &TypeTable) {
         let size = insn
-            .typ
+            .typ()
             .map_or(insn.size, |t| types.value_bits(t))
             .max(Bits::new(32));
         let op_size = OperandSize::from_bits(size);
@@ -270,7 +272,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -485,7 +487,7 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
         let dst_loc = self.get_location(target);
@@ -522,7 +524,7 @@ impl X86_64CodeGen {
         // Handle conversions to/from 128-bit integers
         // Check if target or source is an int128 pseudo
         let target_is_int128 = insn
-            .target
+            .target()
             .is_some_and(|t| self.int128_pseudos.contains(&t));
         let src_is_int128 = insn
             .src
@@ -536,7 +538,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -552,16 +554,17 @@ impl X86_64CodeGen {
                 // (e.g., load.8 of a 'char' produces movsbl), so we must
                 // mask to the actual source width to get the unsigned value.
                 let same_reg = matches!(self.get_location(src), Loc::Reg(r) if r == dst_reg);
-                self.emit_move(src, dst_reg, insn.src_size.max(Bits::new(32)));
-                if insn.src_size < Bits::new(32) {
+                self.emit_move(src, dst_reg, insn.src_size().max(Bits::new(32)));
+                if insn.src_size() < Bits::new(32) {
                     // Mask to source width: AND with (1 << src_size) - 1
-                    let mask = (1i64 << insn.src_size.get()) - 1;
+                    let mask = (1i64 << insn.src_size().get()) - 1;
                     self.push_lir(X86Inst::And {
                         size: OperandSize::B32,
                         src: GpOperand::Imm(mask),
                         dst: dst_reg,
                     });
-                } else if insn.src_size == Bits::new(32) && insn.size > Bits::new(32) && same_reg {
+                } else if insn.src_size() == Bits::new(32) && insn.size > Bits::new(32) && same_reg
+                {
                     // `emit_move` elides a same-register move, but a 32-bit
                     // source may hold non-zero upper bits in the 64-bit GP
                     // register. A 32-bit self-move zeroes bits 32..63.
@@ -576,13 +579,13 @@ impl X86_64CodeGen {
                 // Move source at its original size, then sign-extend to the
                 // target width (`B32` for 32-bit results so bits 32..63 are
                 // zeroed rather than sign-extended; `B64` for 64-bit results).
-                self.emit_move(src, dst_reg, insn.src_size.max(Bits::new(32)));
+                self.emit_move(src, dst_reg, insn.src_size().max(Bits::new(32)));
                 let dst_op_size = if insn.size <= Bits::new(32) {
                     OperandSize::B32
                 } else {
                     OperandSize::B64
                 };
-                match insn.src_size.get() {
+                match insn.src_size().get() {
                     8 => {
                         self.push_lir(X86Inst::Movsx {
                             src_size: OperandSize::B8,
@@ -621,7 +624,7 @@ impl X86_64CodeGen {
                 // `int take(signed char)` compiles to a bare `movl %edi, %eax`
                 // and reads whatever the caller left above the byte.
                 self.emit_move(src, dst_reg, Bits::new(64));
-                let signed = insn.typ.is_some_and(|t| !types.is_unsigned(t));
+                let signed = insn.typ().is_some_and(|t| !types.is_unsigned(t));
                 match insn.size.get() {
                     8 | 16 if signed => {
                         // LIR: sign-extend byte/word to dword
@@ -806,7 +809,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -857,7 +860,7 @@ impl X86_64CodeGen {
     /// target(64) = lo64(src(128))
     pub(super) fn emit_lo64(&mut self, insn: &Instruction) {
         let src = insn.src[0];
-        let target = insn.target.expect("Lo64 must have target");
+        let target = insn.target().expect("Lo64 must have target");
         let dst_loc = self.get_location(target);
         let dst_reg = match &dst_loc {
             Loc::Reg(r) => *r,
@@ -873,7 +876,7 @@ impl X86_64CodeGen {
     /// target(64) = hi64(src(128))
     pub(super) fn emit_hi64(&mut self, insn: &Instruction) {
         let src = insn.src[0];
-        let target = insn.target.expect("Hi64 must have target");
+        let target = insn.target().expect("Hi64 must have target");
         let dst_loc = self.get_location(target);
         let dst_reg = match &dst_loc {
             Loc::Reg(r) => *r,
@@ -890,7 +893,7 @@ impl X86_64CodeGen {
     pub(super) fn emit_pair64(&mut self, insn: &Instruction) {
         let src_lo = insn.src[0];
         let src_hi = insn.src[1];
-        let target = insn.target.expect("Pair64 must have target");
+        let target = insn.target().expect("Pair64 must have target");
         let dst_loc = self.get_location(target);
 
         // Store lo half
@@ -905,7 +908,7 @@ impl X86_64CodeGen {
     /// UMulHi: upper 64 bits of 64×64 unsigned multiply.
     /// Uses mul instruction which puts result in RDX:RAX.
     pub(super) fn emit_umulhi(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("UMulHi must have target");
+        let target = insn.target().expect("UMulHi must have target");
         // An operand that dies here may sit in RAX (`operand_survives`), and
         // moving the other one into RAX first would destroy it. The product
         // commutes, so the one already in RAX stays there.

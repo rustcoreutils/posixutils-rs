@@ -120,7 +120,7 @@ impl AddrMap {
                 if insn.op == Opcode::Nop {
                     continue;
                 }
-                if let Some(t) = insn.target {
+                if let Some(t) = insn.target() {
                     defs.insert(t, (b, i));
                 }
             }
@@ -174,7 +174,7 @@ impl AddrMap {
         id: PseudoId,
     ) -> Option<(Bits, Option<TypeId>)> {
         if let Some(d) = self.def(func, id) {
-            return Some((d.size, d.typ));
+            return Some((d.size, d.typ()));
         }
         func.arg_value_type(id, types)
             .map(|t| (types.value_bits(t), Some(t)))
@@ -196,7 +196,7 @@ impl AddrMap {
         let Some(&addr) = insn.src.first() else {
             return MemLoc::unknown();
         };
-        self.resolve(func, addr, insn.offset, insn.size, insn.typ)
+        self.resolve(func, addr, insn.offset(), insn.size, insn.typ())
     }
 
     /// The whole object `p` points into: its base and how far in `p` is,
@@ -233,7 +233,7 @@ impl AddrMap {
         // registers writes its receiving local this way, with no `Store`
         // anywhere. The extent is left unknown because `insn.size` describes
         // a register, not the aggregate.
-        if let Some(t) = insn.target {
+        if let Some(t) = insn.target() {
             if matches!(
                 func.get_pseudo(t).map(|p| &p.kind),
                 Some(PseudoKind::Sym(_))

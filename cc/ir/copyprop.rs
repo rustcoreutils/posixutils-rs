@@ -114,7 +114,7 @@ fn forwarding(func: &Function, types: &TypeTable) -> HashMap<PseudoId, PseudoId>
         }
     }
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
-        if let (Some(t), Some(typ)) = (insn.target, insn.typ) {
+        if let (Some(t), Some(typ)) = (insn.target(), insn.typ()) {
             shape.insert(
                 t,
                 Shape {
@@ -130,7 +130,7 @@ fn forwarding(func: &Function, types: &TypeTable) -> HashMap<PseudoId, PseudoId>
         if insn.op != Opcode::Copy || insn.src.len() != 1 {
             continue;
         }
-        let (Some(target), Some(typ)) = (insn.target, insn.typ) else {
+        let (Some(target), Some(typ)) = (insn.target(), insn.typ()) else {
             continue;
         };
         // A `Sym` target names storage, and uses of it are addresses, not
@@ -367,8 +367,8 @@ mod tests {
             goto_labels: vec![],
         }));
         let mut phi = Instruction::new(Opcode::Phi);
-        phi.target = Some(PseudoId(3));
-        phi.phi_list.push((BasicBlockId(0), PseudoId(2)));
+        phi.set_target(Some(PseudoId(3)));
+        phi.phi_list_mut().push((BasicBlockId(0), PseudoId(2)));
         let mut f = func_of(
             vec![
                 Instruction::binop(
@@ -396,7 +396,7 @@ mod tests {
                 .pseudo,
             PseudoId(2)
         );
-        assert_eq!(f.blocks[0].insns[4].phi_list[0].1, PseudoId(2));
+        assert_eq!(f.blocks[0].insns[4].phi_list()[0].1, PseudoId(2));
     }
 
     #[test]

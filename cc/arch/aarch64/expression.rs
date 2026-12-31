@@ -33,7 +33,7 @@ impl Aarch64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -144,7 +144,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -187,7 +187,7 @@ impl Aarch64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -247,7 +247,7 @@ impl Aarch64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -467,7 +467,7 @@ impl Aarch64CodeGen {
     }
 
     pub(super) fn emit_compare(&mut self, insn: &Instruction, types: &TypeTable) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
         let Some(cond) = self.emit_compare_flags(insn, types) else {
@@ -495,13 +495,13 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
         // Handle truncation FROM 128-bit (Zext/Sext TO 128 handled by mapping pass)
-        if insn.src_size == Bits::new(128) && insn.op == Opcode::Trunc {
+        if insn.src_size() == Bits::new(128) && insn.op == Opcode::Trunc {
             self.emit_int128_trunc(insn);
             return;
         }
@@ -516,7 +516,7 @@ impl Aarch64CodeGen {
             Opcode::Zext => {
                 // Zero extend: use uxtb, uxth, or just mov for 32->64
                 self.emit_move(src, dst_reg, Bits::new(64));
-                match insn.src_size.get() {
+                match insn.src_size().get() {
                     8 => {
                         self.push_lir(Aarch64Inst::Uxtb {
                             src: dst_reg,
@@ -549,7 +549,7 @@ impl Aarch64CodeGen {
             Opcode::Sext => {
                 // Sign extend: use sxtb, sxth, sxtw based on source size
                 self.emit_move(src, dst_reg, Bits::new(64));
-                match insn.src_size.get() {
+                match insn.src_size().get() {
                     8 => {
                         self.push_lir(Aarch64Inst::Sxtb {
                             dst_size: OperandSize::B64,
@@ -585,7 +585,7 @@ impl Aarch64CodeGen {
                 // zero-extended `(char)0xC3` reached Apple clang as 195 where
                 // it reads -61.
                 self.emit_move(src, dst_reg, Bits::new(64));
-                let signed = insn.typ.is_some_and(|t| !types.is_unsigned(t));
+                let signed = insn.typ().is_some_and(|t| !types.is_unsigned(t));
                 match insn.size.get() {
                     8 if signed => {
                         self.push_lir(Aarch64Inst::Sxtb {
@@ -710,7 +710,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -777,7 +777,7 @@ impl Aarch64CodeGen {
     /// Lo64: extract low 64 bits from 128-bit pseudo.
     pub(super) fn emit_lo64(&mut self, insn: &Instruction) {
         let src = insn.src[0];
-        let target = insn.target.expect("Lo64 must have target");
+        let target = insn.target().expect("Lo64 must have target");
         // Load both halves, use lo
         self.load_int128(src, Reg::X9, Reg::X10);
         let dst_loc = self.get_location(target);
@@ -798,7 +798,7 @@ impl Aarch64CodeGen {
     /// Hi64: extract high 64 bits from 128-bit pseudo.
     pub(super) fn emit_hi64(&mut self, insn: &Instruction) {
         let src = insn.src[0];
-        let target = insn.target.expect("Hi64 must have target");
+        let target = insn.target().expect("Hi64 must have target");
         // Load both halves, use hi
         self.load_int128(src, Reg::X9, Reg::X10);
         let dst_loc = self.get_location(target);
@@ -820,7 +820,7 @@ impl Aarch64CodeGen {
     pub(super) fn emit_pair64(&mut self, insn: &Instruction) {
         let src_lo = insn.src[0];
         let src_hi = insn.src[1];
-        let target = insn.target.expect("Pair64 must have target");
+        let target = insn.target().expect("Pair64 must have target");
 
         self.emit_move(src_lo, Reg::X9, Bits::new(64));
         self.emit_move(src_hi, Reg::X10, Bits::new(64));
@@ -829,7 +829,7 @@ impl Aarch64CodeGen {
 
     /// UMulHi: upper 64 bits of 64×64 unsigned multiply.
     pub(super) fn emit_umulhi(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("UMulHi must have target");
+        let target = insn.target().expect("UMulHi must have target");
         let src1 = insn.src[0];
         let src2 = insn.src[1];
         let dst_loc = self.get_location(target);

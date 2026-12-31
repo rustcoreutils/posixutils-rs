@@ -42,56 +42,8 @@
 // to simplify after lowering would reintroduce every lost copy.
 //
 
-use super::{BasicBlock, BasicBlockId, Function, InsnExtra, Instruction, Opcode};
+use super::{BasicBlock, BasicBlockId, BlockList, Function, Instruction, Opcode};
 use std::collections::{HashMap, HashSet};
-
-/// Every block an [`Instruction`] can transfer control to, as an iterator of
-/// references to its slots, repeats included: the true and false targets,
-/// each switch case and the default, then the `asm goto` labels, then a
-/// call's landing pad. Expanded
-/// once over a shared instruction and once (with `mut`) over a unique one,
-/// so the walk that reads the targets and the walks that rewrite them are
-/// one list.
-macro_rules! target_slots {
-    ($insn:expr $(, $m:tt)?) => {{
-        let Instruction {
-            bb_true,
-            bb_false,
-            extra,
-            ..
-        } = $insn;
-        let (cases, default, asm, pad) = match extra {
-            Some(e) => {
-                let InsnExtra {
-                    switch_cases,
-                    switch_default,
-                    asm_data,
-                    landing_pad,
-                    ..
-                } = &$($m)? **e;
-                (
-                    Some(switch_cases),
-                    Some(switch_default),
-                    Some(asm_data),
-                    Some(landing_pad),
-                )
-            }
-            None => (None, None, None, None),
-        };
-        bb_true
-            .into_iter()
-            .chain(bb_false)
-            .chain(cases.into_iter().flatten().map(|(_, _, b)| b))
-            .chain(default.into_iter().flatten())
-            .chain(
-                asm.into_iter()
-                    .flatten()
-                    .flat_map(|d| &$($m)? d.goto_labels)
-                    .map(|(b, _)| b),
-            )
-            .chain(pad.into_iter().flatten())
-    }};
-}
 
 impl Instruction {
     /// Every block this instruction can transfer control to: a branch's and a
@@ -102,12 +54,11 @@ impl Instruction {
         let mut out = Vec::new();
         // A switch can name thousands of cases, most landing together.
         let mut seen = HashSet::new();
-        let mut add = |b: BasicBlockId| {
+        self.visit_control_targets(|b| {
             if seen.insert(b) {
                 out.push(b);
             }
-        };
-        target_slots!(self).copied().for_each(&mut add);
+        });
         out
     }
 
@@ -121,11 +72,11 @@ impl Instruction {
     /// Only the control targets: a `Phi`'s predecessors name the edges *into*
     /// its block, which no change to this block's successors moves.
     fn retarget(&mut self, map: &HashMap<BasicBlockId, BasicBlockId>) {
-        for b in target_slots!(self, mut) {
+        self.visit_control_targets_mut(|b| {
             if let Some(to) = map.get(b) {
                 *b = *to;
             }
-        }
+        });
     }
 
     /// Rewrite every block this instruction names: each control target
@@ -135,8 +86,10 @@ impl Instruction {
     /// For copying an instruction into another block numbering, where every
     /// block id changes; an edit to one edge wants [`Self::retarget`].
     pub fn for_each_block_mut(&mut self, mut f: impl FnMut(&mut BasicBlockId)) {
-        target_slots!(self, mut).for_each(&mut f);
-        self.phi_list.iter_mut().for_each(|(b, _)| f(b));
+        self.visit_control_targets_mut(&mut f);
+        if let Some(extra) = self.extra.as_deref_mut() {
+            extra.phi_list.iter_mut().for_each(|(b, _)| f(b));
+        }
     }
 }
 
@@ -213,7 +166,7 @@ impl BasicBlock {
         }
         for insn in &mut self.insns {
             if insn.op == Opcode::Phi {
-                for (p, _) in &mut insn.phi_list {
+                for (p, _) in insn.phi_list_mut() {
                     if *p == old {
                         *p = new;
                     }
@@ -230,7 +183,7 @@ impl BasicBlock {
         if real.next().is_some() {
             return None;
         }
-        br.bb_true.filter(|t| *t != self.id)
+        br.bb_true().filter(|t| *t != self.id)
     }
 }
 
@@ -253,15 +206,21 @@ impl Function {
     /// Record the edge `from` -> `to`. The instructions of `from` must already
     /// name it; this updates the cache.
     pub fn add_edge(&mut self, from: BasicBlockId, to: BasicBlockId) {
+        let mut changed = false;
         if let Some(b) = self.get_block_mut(from) {
             if !b.children.contains(&to) {
                 b.children.push(to);
+                changed = true;
             }
         }
         if let Some(b) = self.get_block_mut(to) {
             if !b.parents.contains(&from) {
                 b.parents.push(from);
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
     }
 
@@ -276,6 +235,9 @@ impl Function {
             .get_block_mut(from)
             .map(|b| std::mem::take(&mut b.children))
             .unwrap_or_default();
+        if moved.is_empty() {
+            return;
+        }
         for &c in &moved {
             if let Some(b) = self.get_block_mut(c) {
                 b.rename_predecessor(from, to);
@@ -285,6 +247,7 @@ impl Function {
             debug_assert!(b.children.is_empty(), "{to} already has successors");
             b.children = moved;
         }
+        self.bump_cfg_epoch();
     }
 
     /// Give every call in `blocks` that may throw and has no landing pad the
@@ -340,8 +303,11 @@ impl Function {
     /// in `from` that supplied that operand -- left behind, phi elimination
     /// would still turn it into a copy into the phi's target.
     pub fn remove_edge(&mut self, from: BasicBlockId, to: BasicBlockId) {
+        let mut changed = false;
         if let Some(b) = self.get_block_mut(from) {
+            let before = b.children.len();
             b.children.retain(|c| *c != to);
+            changed |= b.children.len() != before;
             for insn in &mut b.insns {
                 if insn
                     .phi_source_dest()
@@ -352,12 +318,17 @@ impl Function {
             }
         }
         if let Some(b) = self.get_block_mut(to) {
+            let before = b.parents.len();
             b.parents.retain(|p| *p != from);
+            changed |= b.parents.len() != before;
             for insn in &mut b.insns {
                 if insn.op == Opcode::Phi {
-                    insn.phi_list.retain(|(p, _)| *p != from);
+                    insn.phi_list_mut().retain(|(p, _)| *p != from);
                 }
             }
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
     }
 
@@ -457,7 +428,7 @@ impl Function {
             }
         }
         src.insns = kept;
-        let order: Vec<BasicBlockId> = src.children.clone();
+        let order: BlockList = src.children.clone();
         for c in &mut src.children {
             if let Some(mid) = map.get(c) {
                 *c = *mid;
@@ -470,8 +441,8 @@ impl Function {
             let mut block = BasicBlock::new(mid);
             block.insns = moved.remove(&to).unwrap_or_default();
             block.insns.push(Instruction::br(to));
-            block.parents = vec![from];
-            block.children = vec![to];
+            block.parents = BlockList::from_slice(&[from]);
+            block.children = BlockList::from_slice(&[to]);
             blocks.push(block);
 
             self.get_block_mut(to)
@@ -505,7 +476,7 @@ impl Function {
             bb.parents.retain(|p| reachable.contains(p));
             for insn in &mut bb.insns {
                 if insn.op == Opcode::Phi {
-                    insn.phi_list.retain(|(p, _)| reachable.contains(p));
+                    insn.phi_list_mut().retain(|(p, _)| reachable.contains(p));
                 }
             }
         }
@@ -604,7 +575,7 @@ impl Function {
                 insn.retarget(&map);
             }
             let mut seen = HashSet::new();
-            let children: Vec<BasicBlockId> = std::mem::take(&mut block.children)
+            let children: BlockList = std::mem::take(&mut block.children)
                 .into_iter()
                 .map(|c| map.get(&c).copied().unwrap_or(c))
                 .filter(|c| seen.insert(*c))
@@ -626,11 +597,14 @@ impl Function {
                 .insns
                 .last()
                 .expect("a block ends in a terminator");
-            if term.op == Opcode::Cbr && term.bb_true == term.bb_false {
-                let to = term.bb_true.expect("a cbr names its targets");
+            if term.op == Opcode::Cbr && term.bb_true() == term.bb_false() {
+                let to = term.bb_true().expect("a cbr names its targets");
                 super::propagate::retarget_terminator(self, b, to);
             }
             changed = true;
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
         changed
     }
@@ -664,7 +638,7 @@ impl Function {
                     .is_some_and(|(phi_bb, _)| starts.get(&phi_bb).is_some_and(|&s| at < s))
                 {
                     insn.op = Opcode::Copy;
-                    insn.phi_list.clear();
+                    insn.clear_phi_list();
                 }
             }
         }
@@ -689,7 +663,7 @@ impl Function {
             return None;
         }
         let next = self.get_block(b)?;
-        (!next.addr_taken && next.parents == [block.id]).then_some(b)
+        (!next.addr_taken && next.parents.as_slice() == [block.id]).then_some(b)
     }
 
     /// Move block `b`'s instructions onto the end of block `a`, its only
@@ -706,12 +680,12 @@ impl Function {
         self.blocks[bi].parents.clear();
         for insn in &mut insns {
             if insn.op == Opcode::Phi {
-                let [(_, value)] = insn.phi_list[..] else {
+                let [(_, value)] = insn.phi_list()[..] else {
                     panic!("a phi has an operand per predecessor");
                 };
                 insn.op = Opcode::Copy;
-                insn.src = vec![value];
-                insn.phi_list.clear();
+                insn.src = super::SmallOps::from([value]);
+                insn.clear_phi_list();
             }
         }
 
@@ -733,7 +707,7 @@ impl Function {
     pub fn successor_map(&self) -> HashMap<BasicBlockId, Vec<BasicBlockId>> {
         self.blocks
             .iter()
-            .map(|b| (b.id, b.children.clone()))
+            .map(|b| (b.id, b.children.to_vec()))
             .collect()
     }
 
@@ -742,7 +716,7 @@ impl Function {
     pub fn predecessor_map(&self) -> HashMap<BasicBlockId, Vec<BasicBlockId>> {
         self.blocks
             .iter()
-            .map(|b| (b.id, b.parents.clone()))
+            .map(|b| (b.id, b.parents.to_vec()))
             .collect()
     }
 
@@ -812,7 +786,7 @@ pub(crate) fn sink_divisions(f: &mut Function, t: &crate::types::TypeTable) {
                 i.op,
                 Opcode::DivU | Opcode::DivS | Opcode::ModU | Opcode::ModS
             ) {
-                let Some(Some(dest)) = i.target.and_then(|p| users.get(&p)) else {
+                let Some(Some(dest)) = i.target().and_then(|p| users.get(&p)) else {
                     break;
                 };
                 if *dest == head.id || !head.children.contains(dest) {
@@ -820,7 +794,7 @@ pub(crate) fn sink_divisions(f: &mut Function, t: &crate::types::TypeTable) {
                 }
                 let Some(k) = f.block_index(*dest) else { break };
                 let b = &f.blocks[k];
-                if b.parents != [head.id]
+                if b.parents.as_slice() != [head.id]
                     || b.addr_taken
                     || b.insns.iter().any(|i| i.op == Opcode::Phi)
                 {
@@ -874,11 +848,11 @@ pub(crate) fn switch_tables(
                 || !(0..cases.len() as i64).contains(&lo)
                 || id == miss
                 || b.addr_taken
-                || b.parents != [head.id]
+                || b.parents.as_slice() != [head.id]
                 || set.op != Opcode::SetVal
                 || ret.op != Opcode::Ret
                 || ret.size.get() != 32
-                || ret.src.first() != set.target.as_ref()
+                || ret.src.first() != set.target().as_ref()
                 || !t.is_integer(f.return_type)
             {
                 break;
@@ -983,9 +957,9 @@ mod tests {
     fn simplify_cfg_merges_a_chain_and_turns_its_phis_into_copies() {
         let int = TypeTable::new(&Target::host()).int_id;
         let mut src = Instruction::phi_source(PseudoId(10), PseudoId(2), int, Bits::new(32));
-        src.phi_list = vec![(BasicBlockId(1), PseudoId(11))];
+        *src.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(11))];
         let mut phi = Instruction::phi(PseudoId(11), int, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), PseudoId(10))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), PseudoId(10))];
         let mut f = function(vec![
             (0, vec![entry(), src, br(1)], vec![1]),
             (1, vec![phi, Instruction::ret(Some(PseudoId(11)))], vec![]),
@@ -998,7 +972,7 @@ mod tests {
             vec![Opcode::Entry, Opcode::Copy, Opcode::Copy, Opcode::Ret]
         );
         assert_eq!(f.blocks[0].insns[2].src, vec![PseudoId(10)]);
-        assert!(f.blocks[0].insns.iter().all(|i| i.phi_list.is_empty()));
+        assert!(f.blocks[0].insns.iter().all(|i| i.phi_list().is_empty()));
         valid(&f);
         assert!(!f.simplify_cfg(), "a second run finds nothing");
     }
@@ -1021,7 +995,7 @@ mod tests {
                 insns.push(entry());
             } else {
                 let mut phi = Instruction::phi(phi_of(i), int, Bits::new(32));
-                phi.phi_list = vec![(BasicBlockId(i - 1), src_of(i - 1))];
+                *phi.phi_list_mut() = vec![(BasicBlockId(i - 1), src_of(i - 1))];
                 insns.push(phi);
                 handed = phi_of(i);
             }
@@ -1030,7 +1004,7 @@ mod tests {
                 blocks.push((i, insns, vec![]));
             } else {
                 let mut src = Instruction::phi_source(src_of(i), handed, int, Bits::new(32));
-                src.phi_list = vec![(BasicBlockId(i + 1), phi_of(i + 1))];
+                *src.phi_list_mut() = vec![(BasicBlockId(i + 1), phi_of(i + 1))];
                 insns.push(src);
                 insns.push(br(i + 1));
                 blocks.push((i, insns, vec![i + 1]));
@@ -1046,12 +1020,12 @@ mod tests {
         assert_eq!(insns.last().unwrap().op, Opcode::Ret);
         let middle = &insns[1..insns.len() - 1];
         assert!(middle.iter().all(|i| i.op == Opcode::Copy));
-        assert!(middle.iter().all(|i| i.phi_list.is_empty()));
+        assert!(middle.iter().all(|i| i.phi_list().is_empty()));
         // Each copy reads what the one before it wrote, from `%2` on.
         let mut prev = PseudoId(2);
         for insn in middle {
             assert_eq!(insn.src, vec![prev]);
-            prev = insn.target.expect("a copy has a target");
+            prev = insn.target().expect("a copy has a target");
         }
         assert_eq!(insns.last().unwrap().src, vec![prev]);
         valid(&f);
@@ -1102,11 +1076,11 @@ mod tests {
     fn simplify_cfg_does_not_thread_into_a_phi() {
         let int = TypeTable::new(&Target::host()).int_id;
         let mut s1 = Instruction::phi_source(PseudoId(10), PseudoId(2), int, Bits::new(32));
-        s1.phi_list = vec![(BasicBlockId(3), PseudoId(12))];
+        *s1.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(12))];
         let mut s2 = Instruction::phi_source(PseudoId(11), PseudoId(1), int, Bits::new(32));
-        s2.phi_list = vec![(BasicBlockId(3), PseudoId(12))];
+        *s2.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(12))];
         let mut phi = Instruction::phi(PseudoId(12), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(10)),
             (BasicBlockId(2), PseudoId(11)),
         ];
@@ -1152,11 +1126,11 @@ mod tests {
     fn move_successors_hands_the_edges_to_the_tail() {
         let int = TypeTable::new(&Target::host()).int_id;
         let mut src0 = Instruction::phi_source(PseudoId(10), PseudoId(2), int, Bits::new(32));
-        src0.phi_list = vec![(BasicBlockId(2), PseudoId(11))];
+        *src0.phi_list_mut() = vec![(BasicBlockId(2), PseudoId(11))];
         let mut src1 = Instruction::phi_source(PseudoId(12), PseudoId(2), int, Bits::new(32));
-        src1.phi_list = vec![(BasicBlockId(2), PseudoId(11))];
+        *src1.phi_list_mut() = vec![(BasicBlockId(2), PseudoId(11))];
         let mut phi = Instruction::phi(PseudoId(11), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(0), PseudoId(10)),
             (BasicBlockId(1), PseudoId(12)),
         ];
@@ -1167,7 +1141,7 @@ mod tests {
         ]);
         f.rebuild_block_idx();
         assert_eq!(
-            f.get_block(BasicBlockId(2)).unwrap().parents,
+            f.get_block(BasicBlockId(2)).unwrap().parents.as_slice(),
             [0, 1].map(BasicBlockId)
         );
 
@@ -1180,13 +1154,13 @@ mod tests {
         f.add_edge(BasicBlockId(0), BasicBlockId(3));
 
         let block = |id| f.get_block(BasicBlockId(id)).unwrap();
-        assert_eq!(block(0).children, [BasicBlockId(3)]);
-        assert_eq!(block(3).children, [1, 2].map(BasicBlockId));
-        assert_eq!(block(3).parents, [BasicBlockId(0)]);
-        assert_eq!(block(1).parents, [BasicBlockId(3)]);
-        assert_eq!(block(2).parents, [3, 1].map(BasicBlockId));
+        assert_eq!(block(0).children.as_slice(), [BasicBlockId(3)]);
+        assert_eq!(block(3).children.as_slice(), [1, 2].map(BasicBlockId));
+        assert_eq!(block(3).parents.as_slice(), [BasicBlockId(0)]);
+        assert_eq!(block(1).parents.as_slice(), [BasicBlockId(3)]);
+        assert_eq!(block(2).parents.as_slice(), [3, 1].map(BasicBlockId));
         assert_eq!(
-            block(2).insns[0].phi_list,
+            block(2).insns[0].phi_list(),
             [
                 (BasicBlockId(3), PseudoId(10)),
                 (BasicBlockId(1), PseudoId(12))
@@ -1245,20 +1219,29 @@ mod tests {
             ops(BasicBlockId(0)),
             [Opcode::Entry, Opcode::Call, Opcode::Br]
         );
-        assert_eq!(block(BasicBlockId(0)).children, [added[0], BasicBlockId(2)]);
+        assert_eq!(
+            block(BasicBlockId(0)).children.as_slice(),
+            [added[0], BasicBlockId(2)]
+        );
         assert_eq!(ops(added[0]), [Opcode::Call, Opcode::Call, Opcode::Br]);
         assert_eq!(block(added[0]).insns[0].extra().landing_pad, None);
         assert_eq!(
             block(added[0]).insns[1].extra().landing_pad,
             Some(BasicBlockId(2))
         );
-        assert_eq!(block(added[0]).children, [BasicBlockId(1), BasicBlockId(2)]);
-        assert_eq!(block(BasicBlockId(1)).parents, [added[0]]);
+        assert_eq!(
+            block(added[0]).children.as_slice(),
+            [BasicBlockId(1), BasicBlockId(2)]
+        );
+        assert_eq!(block(BasicBlockId(1)).parents.as_slice(), [added[0]]);
         assert_eq!(
             block(BasicBlockId(1)).insns[0].extra().landing_pad,
             Some(BasicBlockId(3))
         );
-        assert_eq!(block(BasicBlockId(2)).parents, [BasicBlockId(0), added[0]]);
+        assert_eq!(
+            block(BasicBlockId(2)).parents.as_slice(),
+            [BasicBlockId(0), added[0]]
+        );
         valid(&f);
     }
 
@@ -1270,7 +1253,7 @@ mod tests {
     fn retarget_moves_control_targets_and_not_phi_predecessors() {
         let types = TypeTable::new(&Target::host());
         let mut phi = Instruction::phi(PseudoId(9), types.int_id, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(1), PseudoId(2))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(2))];
         let mut sw = Instruction::switch_insn(
             PseudoId(1),
             vec![(0, 0, BasicBlockId(1)), (1, 1, BasicBlockId(2))],
@@ -1280,7 +1263,7 @@ mod tests {
         let map = std::collections::HashMap::from([(BasicBlockId(1), BasicBlockId(5))]);
         phi.retarget(&map);
         sw.retarget(&map);
-        assert_eq!(phi.phi_list, [(BasicBlockId(1), PseudoId(2))]);
+        assert_eq!(phi.phi_list(), [(BasicBlockId(1), PseudoId(2))]);
         assert_eq!(sw.control_targets(), [5, 2].map(BasicBlockId));
     }
 }

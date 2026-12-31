@@ -1473,7 +1473,7 @@ mod tests {
     fn a_value_across_setjmp_keeps_its_place_wherever_setjmp_reaches() {
         let types = types();
         let mut setjmp = Instruction::new(Opcode::Setjmp);
-        setjmp.target = Some(p(2));
+        setjmp.set_target(Some(p(2)));
         let (b0, b1, b2) = (BasicBlockId(0), BasicBlockId(1), BasicBlockId(2));
         let mut f = one_block(
             &types,
@@ -1484,14 +1484,14 @@ mod tests {
                 Instruction::cbr(p(2), b1, b2),
             ],
         );
-        f.blocks[0].children = vec![b1, b2];
+        f.blocks[0].children = (vec![b1, b2]).into();
         let mut resumed = BasicBlock::new(b1);
         resumed.add_insn(Instruction::ret(Some(p(1))));
-        resumed.parents = vec![b0];
+        resumed.parents = (vec![b0]).into();
         let mut direct = BasicBlock::new(b2);
         direct.add_insn(copy(&types, 3, ONE));
         direct.add_insn(Instruction::ret(Some(p(3))));
-        direct.parents = vec![b0];
+        direct.parents = (vec![b0]).into();
         f.add_block(resumed);
         f.add_block(direct);
 

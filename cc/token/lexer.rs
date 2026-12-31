@@ -20,7 +20,7 @@ pub use crate::diag::Position;
 // Lexer Mode
 
 /// Lexer mode - controls how a few characters are classified
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LexerMode {
     /// C mode: `'` and `"` both open a literal.
     #[default]

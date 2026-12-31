@@ -58,7 +58,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -67,7 +67,7 @@ impl X86_64CodeGen {
             Loc::Xmm(x) => *x,
             _ => XmmReg::Xmm15,
         };
-        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ(), insn.size, types, &self.base.target);
         let src = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
         self.push_fp_access_load(insn, fp_size, src, dst_xmm);
 
@@ -76,7 +76,7 @@ impl X86_64CodeGen {
             self.emit_fp_move_from_xmm(
                 dst_xmm,
                 &dst_loc,
-                self.fp_format(insn.typ, insn.size, types),
+                self.fp_format(insn.typ(), insn.size, types),
             );
         }
     }
@@ -87,14 +87,14 @@ impl X86_64CodeGen {
             (Some(&a), Some(&v)) => (a, v),
             _ => return,
         };
-        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ(), insn.size, types, &self.base.target);
 
         // Move value to XMM15 (scratch register); `emit_fp_move` uses only R10
         // and XMM15, so a GP address register in `addr` is preserved.
         self.emit_fp_move(
             value,
             XmmReg::Xmm15,
-            self.fp_format(insn.typ, insn.size, types),
+            self.fp_format(insn.typ(), insn.size, types),
         );
         let dst = self.scalar_mem_operand(addr, insn.displacement(), Reg::R11);
         self.push_fp_access_store(insn, fp_size, XmmReg::Xmm15, dst);
@@ -186,7 +186,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -202,7 +202,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
         // Use type-aware FP size determination
-        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ(), insn.size, types, &self.base.target);
 
         // Helper to emit the FP binop LIR instruction
         let emit_fp_binop_lir = |cg: &mut Self, src: XmmOperand, dst: XmmReg| match insn.op {
@@ -253,7 +253,7 @@ impl X86_64CodeGen {
         };
 
         // Move first operand to destination XMM register
-        self.emit_fp_move(src1, dst_xmm, self.fp_format(insn.typ, insn.size, types));
+        self.emit_fp_move(src1, dst_xmm, self.fp_format(insn.typ(), insn.size, types));
 
         // Apply operation with second operand
         match src2_loc {
@@ -277,7 +277,7 @@ impl X86_64CodeGen {
                 self.emit_fp_imm_to_xmm(
                     v,
                     scratch,
-                    Self::size_from_type(insn.typ, insn.size, types),
+                    Self::size_from_type(insn.typ(), insn.size, types),
                 );
                 emit_fp_binop_lir(self, XmmOperand::Reg(scratch), dst_xmm);
             }
@@ -289,7 +289,7 @@ impl X86_64CodeGen {
                 } else {
                     XmmReg::Xmm15
                 };
-                self.emit_fp_move(src2, scratch, self.fp_format(insn.typ, insn.size, types));
+                self.emit_fp_move(src2, scratch, self.fp_format(insn.typ(), insn.size, types));
                 emit_fp_binop_lir(self, XmmOperand::Reg(scratch), dst_xmm);
             }
         }
@@ -299,7 +299,7 @@ impl X86_64CodeGen {
             self.emit_fp_move_from_xmm(
                 dst_xmm,
                 &dst_loc,
-                self.fp_format(insn.typ, insn.size, types),
+                self.fp_format(insn.typ(), insn.size, types),
             );
         }
     }
@@ -318,10 +318,10 @@ impl X86_64CodeGen {
     /// Emit `Sqrt` of a `float` or `double`: `sqrtss`/`sqrtsd`, correctly
     /// rounded in the current rounding mode.
     pub(super) fn emit_fp_sqrt(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&src), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
-        let fp_size = self.fp_format(insn.typ, insn.size, types);
+        let fp_size = self.fp_format(insn.typ(), insn.size, types);
         let dst_loc = self.get_location(target);
         // A reserved scratch register when the result lives on the stack; see
         // emit_fp_binop.
@@ -366,10 +366,10 @@ impl X86_64CodeGen {
     /// all constants -- the result's own place holds `c` first: none of the
     /// three can be in it, as none is in a register or a slot.
     pub(super) fn emit_fp_fma(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (&[a, b, c], Some(target)) = (insn.src.as_slice(), insn.target) else {
+        let (&[a, b, c], Some(target)) = (insn.src.as_slice(), insn.target()) else {
             return;
         };
-        let size = self.fp_format(insn.typ, insn.size, types);
+        let size = self.fp_format(insn.typ(), insn.size, types);
         let form = self
             .base
             .isa
@@ -536,10 +536,10 @@ impl X86_64CodeGen {
         how: IntegralRounding,
         types: &TypeTable,
     ) {
-        let (Some(&src), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
-        let fp_size = self.fp_format(insn.typ, insn.size, types);
+        let fp_size = self.fp_format(insn.typ(), insn.size, types);
         if self.base.isa.simd() >= X86Simd::Sse41 {
             self.emit_sse41_round(src, target, how, fp_size);
             return;
@@ -762,7 +762,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -776,10 +776,10 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
         // Use type-aware FP size determination
-        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ(), insn.size, types, &self.base.target);
 
         // Move source to destination
-        self.emit_fp_move(src, dst_xmm, self.fp_format(insn.typ, insn.size, types));
+        self.emit_fp_move(src, dst_xmm, self.fp_format(insn.typ(), insn.size, types));
 
         // The sign-bit mask goes in a scratch register that's not dst_xmm.
         let scratch_xmm = if dst_xmm == XmmReg::Xmm15 {
@@ -836,7 +836,7 @@ impl X86_64CodeGen {
             self.emit_fp_move_from_xmm(
                 dst_xmm,
                 &dst_loc,
-                self.fp_format(insn.typ, insn.size, types),
+                self.fp_format(insn.typ(), insn.size, types),
             );
         }
     }
@@ -862,10 +862,10 @@ impl X86_64CodeGen {
     /// Emit `Signbit` of a `float` or `double`: its bits into R10, shifted
     /// down so the sign bit is the whole answer, 0 or 1.
     pub(super) fn emit_fp_signbit(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&src), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
-        let fp_size = self.fp_format(insn.src_typ, insn.src_size, types);
+        let fp_size = self.fp_format(insn.src_typ(), insn.src_size(), types);
         let size = Self::fp_bits_size(fp_size);
         self.emit_fp_move(src, XmmReg::Xmm15, fp_size);
         self.emit_xmm_bits_to_gp(XmmReg::Xmm15, fp_size, Reg::R10);
@@ -888,11 +888,11 @@ impl X86_64CodeGen {
     /// immediate) or R11 (a global); and both are read before the
     /// destination, which may be either one's register, is written.
     pub(super) fn emit_fp_copysign(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target)
+        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target())
         else {
             return;
         };
-        let fp_size = self.fp_format(insn.typ, insn.size, types);
+        let fp_size = self.fp_format(insn.typ(), insn.size, types);
         let size = Self::fp_bits_size(fp_size);
         let top = ShiftCount::Imm((size.bits() - 1) as u8);
         let one = ShiftCount::Imm(1);
@@ -950,7 +950,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1101,13 +1101,15 @@ impl X86_64CodeGen {
     /// Emit integer to float conversion
     pub(super) fn emit_int_to_float(&mut self, insn: &Instruction, types: &TypeTable) {
         // Use type-aware sizing: src_typ is the integer type, typ is the float type
-        let raw_src_size = insn.src_typ.map_or(insn.src_size, |t| types.value_bits(t));
+        let raw_src_size = insn
+            .src_typ()
+            .map_or(insn.src_size(), |t| types.value_bits(t));
         let src_size = raw_src_size.max(Bits::new(32));
         let src = match insn.src.first() {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1119,7 +1121,7 @@ impl X86_64CodeGen {
             _ => XmmReg::Xmm15,
         };
 
-        let fp_size = FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+        let fp_size = FpFormat::from_type_or_bits(insn.typ(), insn.size, types, &self.base.target);
         let is_unsigned_64 = insn.op == Opcode::UCvtF && src_size == Bits::new(64);
 
         // Move integer to R10 first (scratch register) and normalize narrow
@@ -1258,7 +1260,7 @@ impl X86_64CodeGen {
             self.emit_fp_move_from_xmm(
                 dst_xmm,
                 &dst_loc,
-                self.fp_format(insn.typ, insn.size, types),
+                self.fp_format(insn.typ(), insn.size, types),
             );
         }
     }
@@ -1266,24 +1268,24 @@ impl X86_64CodeGen {
     /// Emit float to integer conversion
     pub(super) fn emit_float_to_int(&mut self, insn: &Instruction, types: &TypeTable) {
         // Use type-aware sizing: src_typ is the float type, typ is the integer type
-        let dst_typ = insn.typ.expect("float-to-int conversion must have typ");
+        let dst_typ = insn.typ().expect("float-to-int conversion must have typ");
         let dst_size = types.value_bits(dst_typ).max(Bits::new(32));
         let src = match insn.src.first() {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
         // Move float to XMM15 (reserved scratch — see emit_fp_binop).
         let fp_size =
-            FpFormat::from_type_or_bits(insn.src_typ, insn.src_size, types, &self.base.target);
+            FpFormat::from_type_or_bits(insn.src_typ(), insn.src_size(), types, &self.base.target);
         self.emit_fp_move(
             src,
             XmmReg::Xmm15,
-            self.fp_format(insn.src_typ, insn.src_size, types),
+            self.fp_format(insn.src_typ(), insn.src_size(), types),
         );
 
         let dst_loc = self.get_location(target);
@@ -1439,7 +1441,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1463,12 +1465,12 @@ impl X86_64CodeGen {
         self.emit_fp_move(
             src,
             src_xmm,
-            self.fp_format(insn.src_typ, insn.src_size, types),
+            self.fp_format(insn.src_typ(), insn.src_size(), types),
         );
 
         // Check types directly to determine conversion needed
-        let src_kind = insn.src_typ.map(|t| types.kind(t));
-        let dst_kind = insn.typ.map(|t| types.kind(t));
+        let src_kind = insn.src_typ().map(|t| types.kind(t));
+        let dst_kind = insn.typ().map(|t| types.kind(t));
 
         match (src_kind, dst_kind) {
             (Some(TypeKind::Float), Some(TypeKind::Double | TypeKind::LongDouble)) => {
@@ -1491,8 +1493,12 @@ impl X86_64CodeGen {
             }
             (Some(s), Some(d)) if s == d => {
                 if dst_xmm != src_xmm {
-                    let dst_fp_size =
-                        FpFormat::from_type_or_bits(insn.typ, insn.size, types, &self.base.target);
+                    let dst_fp_size = FpFormat::from_type_or_bits(
+                        insn.typ(),
+                        insn.size,
+                        types,
+                        &self.base.target,
+                    );
                     self.push_lir(X86Inst::MovFp {
                         size: dst_fp_size,
                         src: XmmOperand::Reg(src_xmm),
@@ -1512,7 +1518,7 @@ impl X86_64CodeGen {
             self.emit_fp_move_from_xmm(
                 dst_xmm,
                 &dst_loc,
-                self.fp_format(insn.typ, insn.size, types),
+                self.fp_format(insn.typ(), insn.size, types),
             );
         }
     }

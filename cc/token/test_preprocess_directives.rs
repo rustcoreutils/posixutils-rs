@@ -1927,3 +1927,103 @@ fn test_self_referential_pragma_operand_terminates() {
     // non-termination expansion budget.
     assert!(crate::diag::error_count() > before);
 }
+
+#[test]
+fn test_header_cache_cross_tu_and_table_switch_safety() {
+    let dir = std::env::temp_dir().join(format!("c17_header_cache_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let hdr = dir.join("item.def");
+    std::fs::write(&hdr, "X(alpha, 1)\nX(beta, 2)\n").expect("write header");
+
+    let inc_paths = vec![dir.to_string_lossy().to_string()];
+    let cfg = PreprocessConfig {
+        include_paths: &inc_paths,
+        ..PreprocessConfig::default()
+    };
+    let src = "\
+#define X(n, v) n = v,
+#include \"item.def\"
+#undef X
+#define X(n, v) (v + 10),
+#include \"item.def\"
+";
+
+    let mut cache = HeaderCache::new();
+    let mut shared_idents = IdentTable::new();
+
+    // TU 1 populates the cache; TU 2 replays from cached tokens using the same StringTable.
+    let run_tu = |idents: &mut IdentTable, cache: &mut HeaderCache| -> Vec<String> {
+        crate::diag::clear_streams();
+        let stream = crate::diag::init_stream("<tu>");
+        let tokens = Tokenizer::new(src.as_bytes(), stream, idents).tokenize();
+        let (out, _) =
+            preprocess_collecting_with_cache(tokens, &Target::host(), idents, "<tu>", &cfg, cache);
+        out.iter()
+            .filter(|t| {
+                !matches!(
+                    t.typ,
+                    TokenType::StreamBegin | TokenType::StreamEnd | TokenType::FileChange
+                )
+            })
+            .map(|t| show_token(t, idents))
+            .collect()
+    };
+
+    let tu1 = run_tu(&mut shared_idents, &mut cache);
+    assert!(
+        !cache.file_tokens.is_empty(),
+        "clean header should be cached"
+    );
+    let tu2 = run_tu(&mut shared_idents, &mut cache);
+    assert_eq!(tu1, tu2, "cross-TU cached replay must match first TU");
+
+    // Switching to an unrelated StringTable must invalidate cached tokens cleanly
+    // instead of handing back stale StringIds.
+    let mut other_idents = IdentTable::new();
+    other_idents.intern("unrelated_first_symbol");
+    let tu3 = run_tu(&mut other_idents, &mut cache);
+    assert_eq!(tu1, tu3, "table switch must safely re-tokenize");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_header_cache_skips_headers_with_lexer_errors() {
+    let dir =
+        std::env::temp_dir().join(format!("c17_header_cache_err_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let bad_hdr = dir.join("bad.h");
+    std::fs::write(&bad_hdr, "int x; /* unterminated comment\n").expect("write bad header");
+
+    let inc_paths = vec![dir.to_string_lossy().to_string()];
+    let cfg = PreprocessConfig {
+        include_paths: &inc_paths,
+        ..PreprocessConfig::default()
+    };
+    let src = "#include \"bad.h\"\n";
+    let mut cache = HeaderCache::new();
+    let mut idents = IdentTable::new();
+
+    for round in 0..2 {
+        crate::diag::clear_streams();
+        let stream = crate::diag::init_stream("<tu>");
+        let tokens = Tokenizer::new(src.as_bytes(), stream, &mut idents).tokenize();
+        let before = crate::diag::error_count();
+        let _ = preprocess_collecting_with_cache(
+            tokens,
+            &Target::host(),
+            &mut idents,
+            "<tu>",
+            &cfg,
+            &mut cache,
+        );
+        assert!(
+            crate::diag::error_count() > before,
+            "unterminated comment diagnostic must fire on round {round}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

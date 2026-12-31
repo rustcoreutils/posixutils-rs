@@ -306,7 +306,7 @@ mod tests {
         let insns = &module.functions[0].blocks[0].insns;
         let tls: Vec<_> = insns.iter().filter(|i| i.op == Opcode::TlsAddr).collect();
         assert_eq!(tls.len(), 1, "one address per block: {insns:?}");
-        let addr = tls[0].target.unwrap();
+        let addr = tls[0].target().unwrap();
         let asm = insns
             .iter()
             .find(|i| i.op == Opcode::Asm)
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(input.offset, 0);
         let add = insns
             .iter()
-            .find(|i| i.op == Opcode::Add && i.target == Some(input.pseudo))
+            .find(|i| i.op == Opcode::Add && i.target() == Some(input.pseudo))
             .expect("offset folded into an add");
         assert_eq!(add.src[0], addr);
         let delta = module.functions[0].get_pseudo(add.src[1]).unwrap();
@@ -376,19 +376,19 @@ mod tests {
         // address-of converted in place.
         assert_eq!(tls.len(), 2, "{insns:?}");
         assert!(tls.iter().all(|i| i.src == [global]), "{insns:?}");
-        let computed = tls[0].target.unwrap();
+        let computed = tls[0].target().unwrap();
         let store = insns.iter().find(|i| i.op == Opcode::Store).unwrap();
         assert_eq!(store.src[0], computed);
         let load = insns
             .iter()
-            .find(|i| i.op == Opcode::Load && i.target == Some(loaded))
+            .find(|i| i.op == Opcode::Load && i.target() == Some(loaded))
             .unwrap();
         assert_eq!(load.src[0], computed);
-        assert!(tls.iter().any(|i| i.target == Some(addr)), "{insns:?}");
+        assert!(tls.iter().any(|i| i.target() == Some(addr)), "{insns:?}");
         // The parameter's own slot is untouched.
         let param_load = insns
             .iter()
-            .find(|i| i.op == Opcode::Load && i.target == Some(from_param))
+            .find(|i| i.op == Opcode::Load && i.target() == Some(from_param))
             .unwrap();
         assert_eq!(param_load.src[0], param);
     }

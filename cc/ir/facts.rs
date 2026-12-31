@@ -112,7 +112,7 @@ impl ConstMap {
                 if !matches!(insn.op, Opcode::Copy | Opcode::Trunc) || insn.src.len() != 1 {
                     continue;
                 }
-                if let Some(target) = insn.target {
+                if let Some(target) = insn.target() {
                     let entry = (insn.src[0], insn.size.get().max(1));
                     if let Some(prev) = copies.insert(target, entry) {
                         if prev != entry {
@@ -326,7 +326,7 @@ impl CmpFacts {
     /// pass that creates one after the facts were built, as `ifconv` does
     /// with each `Select` it makes.
     pub(crate) fn record(&mut self, consts: &ConstMap, insn: &Instruction) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
         if let Some(c) = Combinator::of(insn.op, &insn.src) {
@@ -347,7 +347,7 @@ impl CmpFacts {
                 rhs: consts.root(insn.src[1], width),
                 domain,
                 width,
-                src_typ: insn.src_typ,
+                src_typ: insn.src_typ(),
             },
         );
     }
@@ -628,7 +628,7 @@ mod tests {
             .with_target(PseudoId(3))
             .with_src(PseudoId(2));
         trunc.size = Bits::new(trunc_bits);
-        trunc.src_size = Bits::new(copy_bits);
+        trunc.set_src_size(Bits::new(copy_bits));
         bb.add_insn(trunc);
         bb.add_insn(Instruction::compare(
             Opcode::SetLt,

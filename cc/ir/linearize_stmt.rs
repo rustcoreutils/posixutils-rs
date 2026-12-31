@@ -3533,7 +3533,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let defs: std::collections::HashMap<PseudoId, &Instruction> = bb
             .insns
             .iter()
-            .filter_map(|insn| insn.target.map(|t| (t, insn)))
+            .filter_map(|insn| insn.target().map(|t| (t, insn)))
             .collect();
         let walk = AddrWalk { func, defs: &defs };
         // Storage an operand can be addressed in: a local, or a global that
@@ -3541,7 +3541,7 @@ impl<'a> super::linearize::Linearizer<'a> {
         let data_object = |sym: PseudoId, symaddr: &Instruction| {
             func.local_of(sym).is_some()
                 || symaddr
-                    .typ
+                    .typ()
                     .and_then(|t| self.types.base_type(t))
                     .is_some_and(|t| self.types.kind(t) != TypeKind::Function)
         };

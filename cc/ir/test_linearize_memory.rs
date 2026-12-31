@@ -1094,7 +1094,7 @@ fn test_stmt_expr_value_is_read_before_its_block_ends() {
             let mut names_x = vec![x];
             for insn in &insns {
                 if insn.op == Opcode::SymAddr && insn.src.first() == Some(&x) {
-                    names_x.extend(insn.target);
+                    names_x.extend(insn.target());
                 }
             }
             let end = insns

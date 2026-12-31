@@ -54,12 +54,12 @@ impl Aarch64CodeGen {
     }
     /// Emit a floating-point load instruction
     pub(super) fn emit_fp_load(&mut self, insn: &Instruction, types: &TypeTable) {
-        let size = Self::size_from_type(insn.typ, insn.size, types);
+        let size = Self::size_from_type(insn.typ(), insn.size, types);
         let addr = match insn.src.first() {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -70,7 +70,7 @@ impl Aarch64CodeGen {
         };
         let addr_loc = self.get_location(addr);
 
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
 
         match addr_loc {
             Loc::Reg(r) => {
@@ -117,7 +117,7 @@ impl Aarch64CodeGen {
                     FpFormat::Binary64 => 8,
                     FpFormat::Binary128 | FpFormat::X87Extended => 16,
                 };
-                if insn.offset == 0
+                if insn.offset() == 0
                     && !self.is_elf_tls(&name)
                     && !self.needs_got_access(&name)
                     && self.lo12_folds(&name, bytes)
@@ -169,7 +169,7 @@ impl Aarch64CodeGen {
 
         // Move to final destination if needed
         if !matches!(&dst_loc, Loc::VReg(v) if *v == dst_vreg) {
-            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ, size, types);
+            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ(), size, types);
         }
     }
 
@@ -343,13 +343,13 @@ impl Aarch64CodeGen {
 
     /// Emit FP binary operation (fadd, fsub, fmul, fdiv)
     pub(super) fn emit_fp_binop(&mut self, insn: &Instruction, types: &TypeTable) {
-        let size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
         let (src1, src2) = match (insn.src.first(), insn.src.get(1)) {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -360,8 +360,8 @@ impl Aarch64CodeGen {
         };
 
         // Load operands
-        self.emit_fp_move(src1, VReg::V17, insn.typ, size, types);
-        self.emit_fp_move(src2, VReg::V18, insn.typ, size, types);
+        self.emit_fp_move(src1, VReg::V17, insn.typ(), size, types);
+        self.emit_fp_move(src2, VReg::V18, insn.typ(), size, types);
 
         match insn.op {
             Opcode::FAdd => {
@@ -419,7 +419,7 @@ impl Aarch64CodeGen {
         }
 
         if !matches!(&dst_loc, Loc::VReg(v) if *v == work_reg) {
-            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ, size, types);
+            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ(), size, types);
         }
     }
 
@@ -478,20 +478,20 @@ impl Aarch64CodeGen {
     /// which may be one of their registers, is written. A binary128 one is a
     /// call by now, as for `Sqrt`.
     pub(super) fn emit_fp_fma(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(target), [x, y, z]) = (insn.target, insn.src.as_slice()) else {
+        let (Some(target), [x, y, z]) = (insn.target(), insn.src.as_slice()) else {
             return;
         };
-        let size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
         debug_assert!(fp_size != FpFormat::Binary128, "a binary128 fma is a call");
         let dst_loc = self.get_location(target);
         let work_reg = match &dst_loc {
             Loc::VReg(v) => *v,
             _ => VReg::V16,
         };
-        self.emit_fp_move(*x, VReg::V17, insn.typ, size, types);
-        self.emit_fp_move(*y, VReg::V18, insn.typ, size, types);
-        self.emit_fp_move(*z, VReg::V16, insn.typ, size, types);
+        self.emit_fp_move(*x, VReg::V17, insn.typ(), size, types);
+        self.emit_fp_move(*y, VReg::V18, insn.typ(), size, types);
+        self.emit_fp_move(*z, VReg::V16, insn.typ(), size, types);
         self.push_lir(Aarch64Inst::Fmadd {
             size: fp_size,
             src1: VReg::V17,
@@ -500,7 +500,7 @@ impl Aarch64CodeGen {
             dst: work_reg,
         });
         if !matches!(&dst_loc, Loc::VReg(v) if *v == work_reg) {
-            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ, size, types);
+            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ(), size, types);
         }
     }
 
@@ -566,13 +566,13 @@ impl Aarch64CodeGen {
     /// Emit `Signbit`: the operand's sign bit, shifted down to be the whole
     /// answer, 0 or 1. The operand's type is `src_typ`; `typ` is the `int`.
     pub(super) fn emit_fp_signbit(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&src), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
-        let size = Self::size_from_type(insn.src_typ, insn.src_size, types);
-        let fp_size = self.fp_size_from_type(insn.src_typ, insn.src_size, types);
+        let size = Self::size_from_type(insn.src_typ(), insn.src_size(), types);
+        let fp_size = self.fp_size_from_type(insn.src_typ(), insn.src_size(), types);
         let (scratch0, _, _) = Reg::scratch_regs();
-        self.emit_fp_move(src, VReg::V17, insn.src_typ, size, types);
+        self.emit_fp_move(src, VReg::V17, insn.src_typ(), size, types);
         let width = self.emit_fp_sign_half_to_gp(fp_size, VReg::V17, scratch0);
         self.emit_gp_shift(false, width, scratch0, width.bits() - 1);
         let dst_loc = self.get_location(target);
@@ -587,12 +587,12 @@ impl Aarch64CodeGen {
     /// Both operands are loaded before the general registers are written,
     /// since loading one may itself go through a scratch register.
     pub(super) fn emit_fp_copysign(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target)
+        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target())
         else {
             return;
         };
-        let size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
         let dst_loc = self.get_location(target);
         let work_reg = match &dst_loc {
             Loc::VReg(v) => *v,
@@ -600,8 +600,8 @@ impl Aarch64CodeGen {
         };
         let (magnitude, sign, _) = Reg::scratch_regs();
 
-        self.emit_fp_move(x, VReg::V17, insn.typ, size, types);
-        self.emit_fp_move(y, VReg::V18, insn.typ, size, types);
+        self.emit_fp_move(x, VReg::V17, insn.typ(), size, types);
+        self.emit_fp_move(y, VReg::V18, insn.typ(), size, types);
         let width = self.emit_fp_sign_half_to_gp(fp_size, VReg::V17, magnitude);
         self.emit_fp_sign_half_to_gp(fp_size, VReg::V18, sign);
         let top = width.bits() - 1;
@@ -635,7 +635,7 @@ impl Aarch64CodeGen {
         }
 
         if !matches!(&dst_loc, Loc::VReg(v) if *v == work_reg) {
-            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ, size, types);
+            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ(), size, types);
         }
     }
 
@@ -647,13 +647,13 @@ impl Aarch64CodeGen {
         types: &TypeTable,
         emit: impl FnOnce(&mut Self, FpFormat, VReg, VReg),
     ) {
-        let size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
         let src = match insn.src.first() {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -663,12 +663,12 @@ impl Aarch64CodeGen {
             _ => VReg::V16,
         };
 
-        self.emit_fp_move(src, VReg::V17, insn.typ, size, types);
+        self.emit_fp_move(src, VReg::V17, insn.typ(), size, types);
 
         emit(self, fp_size, VReg::V17, work_reg);
 
         if !matches!(&dst_loc, Loc::VReg(v) if *v == work_reg) {
-            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ, size, types);
+            self.emit_fp_move_to_loc(work_reg, &dst_loc, insn.typ(), size, types);
         }
     }
 
@@ -682,7 +682,7 @@ impl Aarch64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -741,15 +741,17 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
-        let raw_src_size = insn.src_typ.map_or(insn.src_size, |t| types.value_bits(t));
-        let src_size = Self::size_from_type(insn.src_typ, insn.src_size, types);
-        let dst_size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let raw_src_size = insn
+            .src_typ()
+            .map_or(insn.src_size(), |t| types.value_bits(t));
+        let src_size = Self::size_from_type(insn.src_typ(), insn.src_size(), types);
+        let dst_size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
         let int_size = OperandSize::from_bits(src_size);
 
         let dst_loc = self.get_location(target);
@@ -810,7 +812,7 @@ impl Aarch64CodeGen {
         }
 
         if !matches!(&dst_loc, Loc::VReg(v) if *v == dst_vreg) {
-            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ, dst_size, types);
+            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ(), dst_size, types);
         }
     }
 
@@ -820,14 +822,14 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
-        let src_size = Self::size_from_type(insn.src_typ, insn.src_size, types);
-        let dst_size = Self::size_from_type(insn.typ, insn.size, types);
-        let fp_size = self.fp_size_from_type(insn.src_typ, insn.src_size, types);
+        let src_size = Self::size_from_type(insn.src_typ(), insn.src_size(), types);
+        let dst_size = Self::size_from_type(insn.typ(), insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.src_typ(), insn.src_size(), types);
         let int_size = OperandSize::from_bits(dst_size);
 
         let dst_loc = self.get_location(target);
@@ -837,7 +839,7 @@ impl Aarch64CodeGen {
         };
 
         // Load source to FP register
-        self.emit_fp_move(src, VReg::V17, insn.src_typ, src_size, types);
+        self.emit_fp_move(src, VReg::V17, insn.src_typ(), src_size, types);
 
         // Convert float to integer using truncation toward zero
         // fcvtzu/fcvtzs: float to unsigned/signed int with truncation
@@ -896,15 +898,15 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
-        let src_size = Self::size_from_type(insn.src_typ, insn.src_size, types);
-        let dst_size = Self::size_from_type(insn.typ, insn.size, types);
-        let src_fp_size = self.fp_size_from_type(insn.src_typ, insn.src_size, types);
-        let dst_fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let src_size = Self::size_from_type(insn.src_typ(), insn.src_size(), types);
+        let dst_size = Self::size_from_type(insn.typ(), insn.size, types);
+        let src_fp_size = self.fp_size_from_type(insn.src_typ(), insn.src_size(), types);
+        let dst_fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
 
         let dst_loc = self.get_location(target);
         let dst_vreg = match &dst_loc {
@@ -913,13 +915,13 @@ impl Aarch64CodeGen {
         };
 
         // Load source to FP register
-        self.emit_fp_move(src, VReg::V17, insn.src_typ, src_size, types);
+        self.emit_fp_move(src, VReg::V17, insn.src_typ(), src_size, types);
 
         // Convert between float sizes if types differ
         // fcvt: convert between single and double precision
         // Check types directly rather than FpSizes to properly distinguish conversions
-        let src_kind = insn.src_typ.map(|t| types.kind(t));
-        let dst_kind = insn.typ.map(|t| types.kind(t));
+        let src_kind = insn.src_typ().map(|t| types.kind(t));
+        let dst_kind = insn.typ().map(|t| types.kind(t));
         let needs_convert = match (src_kind, dst_kind) {
             (
                 Some(TypeKind::Float16),
@@ -952,7 +954,7 @@ impl Aarch64CodeGen {
         }
 
         if !matches!(&dst_loc, Loc::VReg(v) if *v == dst_vreg) {
-            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ, dst_size, types);
+            self.emit_fp_move_to_loc(dst_vreg, &dst_loc, insn.typ(), dst_size, types);
         }
     }
 }
@@ -969,14 +971,14 @@ impl Aarch64CodeGen {
             _ => return,
         };
 
-        let fp_size = self.fp_size_from_type(insn.typ, insn.size, types);
+        let fp_size = self.fp_size_from_type(insn.typ(), insn.size, types);
 
         // Get the value into a V register. V17 is a scratch V register.
         let value_loc = self.get_location(value);
         let src_vreg = match value_loc {
             Loc::VReg(v) => v,
             _ => {
-                self.emit_fp_move(value, VReg::V17, insn.typ, insn.size, types);
+                self.emit_fp_move(value, VReg::V17, insn.typ(), insn.size, types);
                 VReg::V17
             }
         };

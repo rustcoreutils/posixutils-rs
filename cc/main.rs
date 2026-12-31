@@ -44,8 +44,8 @@ use symbol::SymbolTable;
 use target::Os;
 use target::{StdRequest, Target};
 use token::{
-    preprocess_asm_file, preprocess_collecting, show_token, strip_bom, token_type_name,
-    PreprocessConfig,
+    preprocess_asm_file, preprocess_collecting_with_cache, show_token, strip_bom, token_type_name,
+    HeaderCache, PreprocessConfig,
 };
 
 // CLI
@@ -744,6 +744,7 @@ fn emit_preprocessed(
     Ok(Compiled::Nothing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_file(
     path: &str,
     args: &Args,
@@ -751,6 +752,8 @@ fn process_file(
     out: &mut Outputs,
     scratch: &Path,
     operand_id: usize,
+    strings: &mut StringTable,
+    header_cache: &mut HeaderCache,
 ) -> Result<Compiled, StepError> {
     let (buffer, display_path) = read_operand(path)?;
 
@@ -760,7 +763,6 @@ fn process_file(
     // here; phase 4 is narrowed to GCC's allowlist inside the preprocessor.
     let dot_i = args.lang_of(path) == Lang::Preprocessed;
 
-    let mut strings = StringTable::for_c(args.strict);
     let config = PreprocessConfig {
         preprocessed: dot_i,
         ..preprocess_config(args, target)
@@ -772,7 +774,7 @@ fn process_file(
         config.trigraphs,
         dot_i,
         args.comments(),
-        &mut strings,
+        strings,
     );
 
     // Dump raw tokens if requested
@@ -784,7 +786,7 @@ fn process_file(
                     token.pos.line,
                     token.pos.col,
                     token_type_name(token.typ),
-                    show_token(token, &strings)
+                    show_token(token, strings)
                 );
             } else {
                 // Skip internal stream markers by token type rather than
@@ -795,7 +797,7 @@ fn process_file(
                         | posixutils_cc::token::TokenType::StreamEnd
                         | posixutils_cc::token::TokenType::FileChange
                 ) {
-                    print!("{} ", show_token(token, &strings));
+                    print!("{} ", show_token(token, strings));
                 }
             }
         }
@@ -809,7 +811,7 @@ fn process_file(
 
     // Preprocess (may add new identifiers from included files)
     let (preprocessed, outcome) =
-        preprocess_collecting(tokens, target, &mut strings, path, &config);
+        preprocess_collecting_with_cache(tokens, target, strings, path, &config, header_cache);
 
     // The dependency rule is a property of preprocessing, so it is written
     // here whichever form asked for it -- before `-E` decides what to print,
@@ -839,7 +841,7 @@ fn process_file(
             args,
             &preprocessed,
             &outcome,
-            &strings,
+            strings,
             display_path,
             pp_layout(args, token::lexer::LexerMode::C, dot_i),
             out.preprocessed,
@@ -852,7 +854,7 @@ fn process_file(
     let codegen_opts = driver::codegen_options(args, target, path, &prefix_maps.debug, code);
     let compiled = pipeline::compile_tokens(
         preprocessed,
-        &strings,
+        strings,
         target,
         &codegen_opts,
         &mut DriverObserver { args, path },
@@ -1988,6 +1990,10 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pp_failed = false;
     let mut pp_wrote = false;
     let mut had_ice = false;
+    // Share interned identifiers and tokenized headers across C source operands
+    // in one invocation so system and project headers are lexed once.
+    let mut shared_strings = StringTable::for_c(args.strict);
+    let mut header_cache = HeaderCache::new();
 
     for (idx, op) in operands.iter().enumerate() {
         if op.kind == OperandKind::LinkerInput && !link_phase {
@@ -2076,7 +2082,16 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
                         object: &obj_name,
                         preprocessed: &mut *pp_out.writer,
                     };
-                    process_file(&op.path, &args, &target, &mut outputs, dir, idx)
+                    process_file(
+                        &op.path,
+                        &args,
+                        &target,
+                        &mut outputs,
+                        dir,
+                        idx,
+                        &mut shared_strings,
+                        &mut header_cache,
+                    )
                 });
                 diag::finish_unit();
                 match result {
@@ -2108,6 +2123,9 @@ fn compile_main() -> Result<(), Box<dyn std::error::Error>> {
             had_ice = true;
             failed = true;
             pp_failed = true;
+            // Discard potentially half-mutated shared caches after an ICE.
+            shared_strings = StringTable::for_c(args.strict);
+            header_cache = HeaderCache::new();
         }
     }
 

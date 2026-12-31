@@ -58,7 +58,7 @@ pub fn eliminate_phi_nodes(func: &mut Function) {
                         (insn.phi_source_dest(), insn.src.first())
                     {
                         debug_assert_eq!(
-                            insn.phi_list.len(),
+                            insn.phi_list().len(),
                             1,
                             "PhiSource must have exactly one back-pointer"
                         );
@@ -74,7 +74,7 @@ pub fn eliminate_phi_nodes(func: &mut Function) {
                                 target: phi_target,
                                 source,
                                 size: insn.size,
-                                typ: insn.typ,
+                                typ: insn.typ(),
                             });
                         }
                     }
@@ -126,7 +126,7 @@ pub fn eliminate_phi_nodes(func: &mut Function) {
                     .with_target(copy_info.target)
                     .with_src(copy_info.source)
                     .with_size(copy_info.size);
-                copy_insn.typ = copy_info.typ;
+                copy_insn.set_typ(copy_info.typ);
 
                 bb.insert_before_terminator(copy_insn);
             }
@@ -139,13 +139,16 @@ pub fn eliminate_phi_nodes(func: &mut Function) {
         if let Some(bb) = func.get_block_mut(bb_id) {
             if insn_idx < bb.insns.len() {
                 let phi = &mut bb.insns[insn_idx];
-                match phi.target.and_then(|t| routed.get(&t).map(|tmp| (t, *tmp))) {
+                match phi
+                    .target()
+                    .and_then(|t| routed.get(&t).map(|tmp| (t, *tmp)))
+                {
                     Some((target, tmp)) => {
                         let mut copy = Instruction::new(Opcode::Copy)
                             .with_target(target)
                             .with_src(tmp)
                             .with_size(phi.size);
-                        copy.typ = phi.typ;
+                        copy.set_typ(phi.typ());
                         copy.pos = phi.pos;
                         *phi = copy;
                     }
@@ -171,7 +174,7 @@ fn route_unsplit_phis(func: &mut Function) -> HashMap<crate::ir::PseudoId, crate
         }
         for insn in &bb.insns {
             if insn.op == Opcode::Phi {
-                targets.extend(insn.target);
+                targets.extend(insn.target());
             }
         }
     }
@@ -370,7 +373,8 @@ fn resolve_placeholders(func: &mut Function) {
         let c = func.create_const_pseudo(v);
         let insn = &mut func.blocks[b].insns[i];
         insn.op = Opcode::Copy;
-        insn.src = vec![c];
+        insn.src = super::SmallOps::from([c]);
+        insn.clear_payload();
     }
 }
 
@@ -405,24 +409,24 @@ mod tests {
 
         // Entry block
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         // %1 = setval 0 (initial value)
         entry.add_insn(Instruction::set_val(PseudoId(1), int_type, Bits::new(32)));
         // PhiSource: %5 = phisrc %1 (-> .L1:%3)
         let mut phisrc1 = Instruction::phi_source(phisrc1_id, PseudoId(1), int_type, Bits::new(32));
-        phisrc1.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *phisrc1.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         entry.add_insn(phisrc1);
         entry.add_insn(Instruction::br(BasicBlockId(1)));
 
         // Condition block with phi (references PhiSource targets)
         let mut cond = BasicBlock::new(BasicBlockId(1));
-        cond.parents = vec![BasicBlockId(0), BasicBlockId(2)];
-        cond.children = vec![BasicBlockId(2), BasicBlockId(3)];
+        cond.parents = (vec![BasicBlockId(0), BasicBlockId(2)]).into();
+        cond.children = (vec![BasicBlockId(2), BasicBlockId(3)]).into();
 
         // Phi node: %3 = phi [.L0: %5], [.L2: %6]
         let mut phi = Instruction::phi(PseudoId(3), int_type, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), phisrc1_id), (BasicBlockId(2), phisrc2_id)];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), phisrc1_id), (BasicBlockId(2), phisrc2_id)];
         cond.add_insn(phi);
         cond.add_insn(Instruction::cbr(
             PseudoId(3),
@@ -432,8 +436,8 @@ mod tests {
 
         // Body block
         let mut body = BasicBlock::new(BasicBlockId(2));
-        body.parents = vec![BasicBlockId(1)];
-        body.children = vec![BasicBlockId(1)];
+        body.parents = (vec![BasicBlockId(1)]).into();
+        body.children = (vec![BasicBlockId(1)]).into();
         // %2 = add %3, 1
         let add = Instruction::binop(
             Opcode::Add,
@@ -446,13 +450,13 @@ mod tests {
         body.add_insn(add);
         // PhiSource: %6 = phisrc %2 (-> .L1:%3)
         let mut phisrc2 = Instruction::phi_source(phisrc2_id, PseudoId(2), int_type, Bits::new(32));
-        phisrc2.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *phisrc2.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         body.add_insn(phisrc2);
         body.add_insn(Instruction::br(BasicBlockId(1)));
 
         // Exit block
         let mut exit = BasicBlock::new(BasicBlockId(3));
-        exit.parents = vec![BasicBlockId(1)];
+        exit.parents = (vec![BasicBlockId(1)]).into();
         exit.add_insn(Instruction::ret(Some(PseudoId(3))));
 
         func.entry = BasicBlockId(0);
@@ -515,13 +519,13 @@ mod tests {
             .filter(|i| i.op == Opcode::Copy)
             .collect();
         assert_eq!(entry_copies.len(), 1, "Entry should have 1 copy");
-        assert_eq!(entry_copies[0].target, Some(PseudoId(3)));
+        assert_eq!(entry_copies[0].target(), Some(PseudoId(3)));
         assert_eq!(entry_copies[0].src, vec![PseudoId(1)]);
 
         let body = func.get_block(BasicBlockId(2)).unwrap();
         let body_copies: Vec<_> = body.insns.iter().filter(|i| i.op == Opcode::Copy).collect();
         assert_eq!(body_copies.len(), 1, "Body should have 1 copy");
-        assert_eq!(body_copies[0].target, Some(PseudoId(3)));
+        assert_eq!(body_copies[0].target(), Some(PseudoId(3)));
         assert_eq!(body_copies[0].src, vec![PseudoId(2)]);
     }
 
@@ -828,32 +832,32 @@ mod tests {
 
         // entry(0): set %1, %2; phisrc for both phis; br cond(1)
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::set_val(PseudoId(1), int_type, Bits::new(32)));
         entry.add_insn(Instruction::set_val(PseudoId(2), int_type, Bits::new(32)));
         // PhiSource for phi_a (%3): src=%1
         let mut ps1 = Instruction::phi_source(phisrc1_id, PseudoId(1), int_type, Bits::new(32));
-        ps1.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *ps1.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         entry.add_insn(ps1);
         // PhiSource for phi_b (%4): src=%2
         let mut ps2 = Instruction::phi_source(phisrc2_id, PseudoId(2), int_type, Bits::new(32));
-        ps2.phi_list = vec![(BasicBlockId(1), PseudoId(4))];
+        *ps2.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(4))];
         entry.add_insn(ps2);
         entry.add_insn(Instruction::br(BasicBlockId(1)));
 
         // cond(1): %3=phi(swap a), %4=phi(swap b), cbr
         let mut cond = BasicBlock::new(BasicBlockId(1));
-        cond.parents = vec![BasicBlockId(0), BasicBlockId(2)];
-        cond.children = vec![BasicBlockId(2), BasicBlockId(3)];
+        cond.parents = (vec![BasicBlockId(0), BasicBlockId(2)]).into();
+        cond.children = (vec![BasicBlockId(2), BasicBlockId(3)]).into();
         let mut phi_a = Instruction::phi(PseudoId(3), int_type, Bits::new(32));
-        phi_a.phi_list = vec![
+        *phi_a.phi_list_mut() = vec![
             (BasicBlockId(0), phisrc1_id),
             (BasicBlockId(2), phisrc3_id), // from body: was %4
         ];
         cond.add_insn(phi_a);
         let mut phi_b = Instruction::phi(PseudoId(4), int_type, Bits::new(32));
-        phi_b.phi_list = vec![
+        *phi_b.phi_list_mut() = vec![
             (BasicBlockId(0), phisrc2_id),
             (BasicBlockId(2), phisrc4_id), // from body: was %3
         ];
@@ -866,21 +870,21 @@ mod tests {
 
         // body(2): swap - phisrc for %3 from %4, phisrc for %4 from %3
         let mut body = BasicBlock::new(BasicBlockId(2));
-        body.parents = vec![BasicBlockId(1)];
-        body.children = vec![BasicBlockId(1)];
+        body.parents = (vec![BasicBlockId(1)]).into();
+        body.children = (vec![BasicBlockId(1)]).into();
         // PhiSource for phi_a (%3): src=%4 (the swap!)
         let mut ps3 = Instruction::phi_source(phisrc3_id, PseudoId(4), int_type, Bits::new(32));
-        ps3.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *ps3.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         body.add_insn(ps3);
         // PhiSource for phi_b (%4): src=%3 (the swap!)
         let mut ps4 = Instruction::phi_source(phisrc4_id, PseudoId(3), int_type, Bits::new(32));
-        ps4.phi_list = vec![(BasicBlockId(1), PseudoId(4))];
+        *ps4.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(4))];
         body.add_insn(ps4);
         body.add_insn(Instruction::br(BasicBlockId(1)));
 
         // exit(3)
         let mut exit = BasicBlock::new(BasicBlockId(3));
-        exit.parents = vec![BasicBlockId(1)];
+        exit.parents = (vec![BasicBlockId(1)]).into();
         exit.add_insn(Instruction::ret(Some(PseudoId(3))));
 
         func.entry = BasicBlockId(0);
@@ -914,7 +918,7 @@ mod tests {
         );
 
         // Verify both phi targets are written to
-        let copy_targets: Vec<_> = body_copies.iter().filter_map(|c| c.target).collect();
+        let copy_targets: Vec<_> = body_copies.iter().filter_map(|c| c.target()).collect();
         assert!(copy_targets.contains(&PseudoId(3)), "Must write to %3");
         assert!(copy_targets.contains(&PseudoId(4)), "Must write to %4");
     }
@@ -1014,12 +1018,12 @@ mod tests {
         let mut b0 = BasicBlock::new(BasicBlockId(0));
         b0.add_insn(Instruction::new(Opcode::Entry));
         let mut s0 = Instruction::phi_source(PseudoId(5), PseudoId(1), int, Bits::new(32));
-        s0.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *s0.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         b0.add_insn(s0);
         b0.add_insn(Instruction::br(BasicBlockId(1)));
         let mut b1 = BasicBlock::new(BasicBlockId(1));
         let mut phi = Instruction::phi(PseudoId(3), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(0), PseudoId(5)),
             (BasicBlockId(1), PseudoId(6)),
         ];
@@ -1033,7 +1037,7 @@ mod tests {
             Bits::new(32),
         ));
         let mut s1 = Instruction::phi_source(PseudoId(6), PseudoId(2), int, Bits::new(32));
-        s1.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *s1.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         b1.add_insn(s1);
         b1.add_insn(Instruction::cbr(
             PseudoId(7),
@@ -1056,7 +1060,7 @@ mod tests {
         let copies_into_x = |b: &BasicBlock| {
             b.insns
                 .iter()
-                .filter(|i| i.op == Opcode::Copy && i.target == Some(PseudoId(3)))
+                .filter(|i| i.op == Opcode::Copy && i.target() == Some(PseudoId(3)))
                 .count()
         };
         // The header copies nothing into `x`: the exit edge must see it intact.
@@ -1076,7 +1080,7 @@ mod tests {
         assert_ne!(latch, BasicBlockId(1));
         let latch = f.get_block(latch).unwrap();
         assert_eq!(copies_into_x(latch), 1);
-        assert_eq!(latch.children, vec![BasicBlockId(1)]);
+        assert_eq!(latch.children.as_slice(), &[BasicBlockId(1)]);
         assert!(
             crate::ir::validate::validate_function_at(&f, crate::ir::validate::Stage::Lowered)
                 .is_ok()
@@ -1102,7 +1106,7 @@ mod tests {
         let mut b0 = BasicBlock::new(BasicBlockId(0));
         b0.add_insn(Instruction::new(Opcode::Entry));
         let mut s0 = Instruction::phi_source(PseudoId(5), PseudoId(1), int, Bits::new(32));
-        s0.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *s0.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         b0.add_insn(s0);
         b0.add_insn(Instruction::cbr(
             PseudoId(7),
@@ -1111,13 +1115,13 @@ mod tests {
         ));
         let mut b3 = BasicBlock::new(BasicBlockId(3));
         let mut s3 = Instruction::phi_source(PseudoId(6), PseudoId(2), int, Bits::new(32));
-        s3.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *s3.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         b3.add_insn(s3);
         b3.add_insn(Instruction::indirect_br(PseudoId(4)));
         let mut b1 = BasicBlock::new(BasicBlockId(1));
         b1.addr_taken = true;
         let mut phi = Instruction::phi(PseudoId(3), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(0), PseudoId(5)),
             (BasicBlockId(3), PseudoId(6)),
         ];
@@ -1143,7 +1147,7 @@ mod tests {
             .insns
             .iter()
             .filter(|i| i.op == Opcode::Copy)
-            .filter_map(|i| i.target)
+            .filter_map(|i| i.target())
             .collect();
         assert_eq!(written.len(), 1);
         assert_ne!(
@@ -1154,7 +1158,7 @@ mod tests {
         // And the label's head copies it into `x`.
         let head = &f.get_block(BasicBlockId(1)).unwrap().insns[0];
         assert_eq!(head.op, Opcode::Copy);
-        assert_eq!(head.target, Some(PseudoId(3)));
+        assert_eq!(head.target(), Some(PseudoId(3)));
         assert_eq!(head.src, written);
     }
 
@@ -1186,13 +1190,13 @@ mod tests {
         }));
         b0.add_insn(asm);
         let mut ps = Instruction::phi_source(PseudoId(2), PseudoId(0), int, Bits::new(32));
-        ps.phi_list = vec![(BasicBlockId(1), PseudoId(3))];
+        *ps.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(3))];
         b0.add_insn(ps);
         b0.add_insn(Instruction::ret(Some(PseudoId(1))));
 
         let mut b1 = BasicBlock::new(BasicBlockId(1));
         let mut phi = Instruction::phi(PseudoId(3), int, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), PseudoId(2))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), PseudoId(2))];
         b1.add_insn(phi);
         b1.add_insn(Instruction::ret(Some(PseudoId(3))));
 
@@ -1229,7 +1233,7 @@ mod tests {
             split
                 .insns
                 .iter()
-                .any(|i| i.op == Opcode::Copy && i.target == Some(PseudoId(3))),
+                .any(|i| i.op == Opcode::Copy && i.target() == Some(PseudoId(3))),
             "split block must carry the phi copy"
         );
     }

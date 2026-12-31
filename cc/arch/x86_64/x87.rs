@@ -144,7 +144,7 @@ impl X86_64CodeGen {
             Some(&a) => a,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -256,7 +256,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -343,7 +343,7 @@ impl X86_64CodeGen {
     /// Emit `Signbit` of a `long double`: bit 15 of its sign-and-exponent
     /// word, read from memory, 0 or 1. Nothing is loaded onto the x87 stack.
     pub(super) fn emit_x87_signbit(&mut self, insn: &Instruction) {
-        let (Some(&src), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
         self.emit_x87_sign_word_load(src, Reg::R10);
@@ -365,7 +365,7 @@ impl X86_64CodeGen {
     /// sign words are read before the result is written, which may be the
     /// storage of either operand.
     pub(super) fn emit_x87_copysign(&mut self, insn: &Instruction) {
-        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target)
+        let (Some(&x), Some(&y), Some(target)) = (insn.src.first(), insn.src.get(1), insn.target())
         else {
             return;
         };
@@ -416,7 +416,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -459,7 +459,7 @@ impl X86_64CodeGen {
             (Some(&s1), Some(&s2)) => (s1, s2),
             _ => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -671,8 +671,8 @@ impl X86_64CodeGen {
     /// Handles conversions between float/double and long double using x87 FPU.
     pub(super) fn emit_x87_fp_cvt(&mut self, insn: &Instruction, types: &TypeTable) {
         // Use type info for proper FP size detection, fall back to size
-        let src_kind = insn.src_typ.map(|t| types.kind(t));
-        let dst_kind = insn.typ.map(|t| types.kind(t));
+        let src_kind = insn.src_typ().map(|t| types.kind(t));
+        let dst_kind = insn.typ().map(|t| types.kind(t));
         let src_is_longdouble = src_kind == Some(TypeKind::LongDouble);
         let dst_is_longdouble = dst_kind == Some(TypeKind::LongDouble);
         let src_is_float = src_kind.expect("x87 convert must have src_typ") == TypeKind::Float;
@@ -681,7 +681,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -839,13 +839,13 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
         let is_unsigned = insn.op == Opcode::UCvtF;
-        let src_bits = insn.src_size;
+        let src_bits = insn.src_size();
         let temp_addr = self.x87_scratch_addr();
 
         // Load source into R10 through `emit_move` (handles TLS/GOT/immediates).
@@ -977,7 +977,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1162,20 +1162,20 @@ impl X86_64CodeGen {
 /// The one rule for both the codegen dispatch and the allocator, which
 /// reserves the [`X87ControlWords`] slot for exactly these.
 pub(super) fn is_x87_float_to_int(insn: &Instruction, types: &TypeTable) -> bool {
-    matches!(insn.op, Opcode::FCvtS | Opcode::FCvtU) && is_long_double(insn.src_typ, types)
+    matches!(insn.op, Opcode::FCvtS | Opcode::FCvtU) && is_long_double(insn.src_typ(), types)
 }
 
 /// An integer to `long double` conversion, which `emit_x87_int_to_float`
 /// computes.
 pub(super) fn is_x87_int_to_float(insn: &Instruction, types: &TypeTable) -> bool {
-    matches!(insn.op, Opcode::SCvtF | Opcode::UCvtF) && is_long_double(insn.typ, types)
+    matches!(insn.op, Opcode::SCvtF | Opcode::UCvtF) && is_long_double(insn.typ(), types)
 }
 
 /// A conversion between `long double` and another floating type, which
 /// `emit_x87_fp_cvt` computes.
 pub(super) fn is_x87_fp_cvt(insn: &Instruction, types: &TypeTable) -> bool {
     insn.op == Opcode::FCvtF
-        && (is_long_double(insn.typ, types) || is_long_double(insn.src_typ, types))
+        && (is_long_double(insn.typ(), types) || is_long_double(insn.src_typ(), types))
 }
 
 /// Whether the code for `insn` may stage a value through the x87 scratch:

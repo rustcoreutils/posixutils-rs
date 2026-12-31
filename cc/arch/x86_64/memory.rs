@@ -456,7 +456,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -487,7 +487,7 @@ impl X86_64CodeGen {
                     let dst_lo = self.int128_lo_mem_loc(&dst_loc);
                     let dst_hi = self.int128_hi_mem_loc(&dst_loc);
                     self.emit_move(addr, Reg::R10, Bits::new(64));
-                    if insn.offset != 0 {
+                    if insn.offset() != 0 {
                         self.push_lir(X86Inst::Add {
                             size: OperandSize::B64,
                             src: GpOperand::Imm(insn.displacement()),
@@ -510,7 +510,7 @@ impl X86_64CodeGen {
                         });
                     }
                 }
-                Loc::Stack(offset) if insn.offset != 0 => {
+                Loc::Stack(offset) if insn.offset() != 0 => {
                     // Member 128-bit load inside a local `Sym` aggregate.
                     let disp = insn.displacement();
                     let dst_lo = self.int128_lo_mem_loc(&dst_loc);
@@ -571,7 +571,7 @@ impl X86_64CodeGen {
                     let dst_lo = self.int128_lo_mem_loc(&dst_loc);
                     let dst_hi = self.int128_hi_mem_loc(&dst_loc);
                     self.emit_move(addr, Reg::R10, Bits::new(64));
-                    if insn.offset != 0 {
+                    if insn.offset() != 0 {
                         self.push_lir(X86Inst::Add {
                             size: OperandSize::B64,
                             src: GpOperand::Imm(insn.displacement()),
@@ -611,7 +611,7 @@ impl X86_64CodeGen {
         }
 
         // Check if this is an FP load
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t)) || matches!(dst_loc, Loc::Xmm(_));
+        let is_fp = insn.typ().is_some_and(|t| types.is_float(t)) || matches!(dst_loc, Loc::Xmm(_));
 
         if is_fp {
             // Long double uses x87, not SSE
@@ -634,7 +634,7 @@ impl X86_64CodeGen {
         // Sign- or zero-extend by the type's signedness. `is_unsigned`
         // answers for plain `char` per the target, so there is nothing to
         // special-case here.
-        let is_unsigned = insn.typ.is_some_and(|t| types.is_unsigned(t));
+        let is_unsigned = insn.typ().is_some_and(|t| types.is_unsigned(t));
 
         let mem = self.access_mem_operand(insn, addr, Reg::R11);
         self.emit_extending_load(mem, mem_size, reg_size, is_unsigned, dst_reg);
@@ -657,7 +657,7 @@ impl X86_64CodeGen {
 
         // Check if this is an FP store
         let value_loc = self.get_location(value);
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
+        let is_fp = insn.typ().is_some_and(|t| types.is_float(t))
             || matches!(value_loc, Loc::Xmm(_) | Loc::FImm(..));
 
         if is_fp {
@@ -697,7 +697,7 @@ impl X86_64CodeGen {
         // decides; everything else at the access width.
         let store_bits = match self.get_location(addr) {
             Loc::Stack(_) if self.pseudos.is_sym(addr) => {
-                SymSlot::store_bits(self.sym_slots.get(&addr), mem_size, insn.offset)
+                SymSlot::store_bits(self.sym_slots.get(&addr), mem_size, insn.offset())
             }
             _ => mem_size,
         };
@@ -728,7 +728,7 @@ impl X86_64CodeGen {
                         src: GpOperand::Mem(self.stack_mem(offset)),
                         dst: GpOperand::Reg(dst),
                     });
-                    if insn.offset != 0 {
+                    if insn.offset() != 0 {
                         self.push_lir(X86Inst::Add {
                             size: OperandSize::B64,
                             src: GpOperand::Imm(insn.displacement()),
@@ -755,7 +755,7 @@ impl X86_64CodeGen {
                         }),
                         dst: GpOperand::Reg(dst),
                     });
-                    if insn.offset != 0 {
+                    if insn.offset() != 0 {
                         self.push_lir(X86Inst::Add {
                             size: OperandSize::B64,
                             src: GpOperand::Imm(insn.displacement()),
@@ -765,7 +765,7 @@ impl X86_64CodeGen {
                 }
             }
             Loc::Reg(r) => {
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(X86Inst::Lea {
                         addr: MemAddr::BaseOffset {
                             base: r,
@@ -786,7 +786,7 @@ impl X86_64CodeGen {
             }
             Loc::Imm(_) => {
                 self.emit_move(addr, dst, Bits::new(64));
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(X86Inst::Add {
                         size: OperandSize::B64,
                         src: GpOperand::Imm(insn.displacement()),
@@ -862,7 +862,7 @@ impl X86_64CodeGen {
         let value_is_storage = self.pseudos.is_sym(value)
             || self.int128_pseudos.contains(&value)
             || insn
-                .typ
+                .typ()
                 .is_some_and(|t| matches!(types.kind(t), TypeKind::Int128 | TypeKind::Vector));
         match value_loc {
             Loc::Stack(offset) => {

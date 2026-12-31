@@ -95,7 +95,7 @@ impl RmwOp {
 
 impl Aarch64CodeGen {
     pub(super) fn emit_atomic_load(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("atomic load needs target");
+        let target = insn.target().expect("atomic load needs target");
         let addr = insn.src[0];
         let width = insn.atomic_width();
         let op_size = OperandSize::from(width);
@@ -136,7 +136,7 @@ impl Aarch64CodeGen {
         });
 
         // Atomic store has no result value
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             self.locations.set(target, Loc::Imm(0));
         }
     }
@@ -145,7 +145,9 @@ impl Aarch64CodeGen {
     /// the old value, compute the new one, store-exclusive it, and retry
     /// until the store succeeds. The result is the old value.
     pub(super) fn emit_atomic_rmw(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("atomic read-modify-write needs target");
+        let target = insn
+            .target()
+            .expect("atomic read-modify-write needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -249,7 +251,7 @@ impl Aarch64CodeGen {
 
     /// Emit atomic compare-and-swap using LL/SC
     pub(super) fn emit_atomic_cas(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("atomic CAS needs target");
+        let target = insn.target().expect("atomic CAS needs target");
         let addr = insn.src[0];
         let expected_ptr = insn.src[1];
         let desired = insn.src[2];
@@ -363,7 +365,7 @@ impl Aarch64CodeGen {
         }
 
         // Fence has no result value, but set target to 0 if present
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             self.locations.set(target, Loc::Imm(0));
         }
     }

@@ -577,12 +577,12 @@ mod tests {
         let mut b0 = BasicBlock::new(entry);
         b0.add_insn(Instruction::new(Opcode::Entry));
         b0.add_insn(Instruction::cbr(PseudoId(1), then, els));
-        b0.children = vec![then, els];
+        b0.children = (vec![then, els]).into();
         func.add_block(b0);
         for id in [then, els] {
             let mut b = BasicBlock::new(id);
             b.add_insn(Instruction::ret(None));
-            b.parents = vec![entry];
+            b.parents = (vec![entry]).into();
             func.add_block(b);
         }
         func.entry = entry;

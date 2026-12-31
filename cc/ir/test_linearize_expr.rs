@@ -737,9 +737,9 @@ fn test_int_to_float_cast_has_src_typ() {
     // Find the conversion instruction and verify src_typ is set
     let func = &module.functions[0];
     let has_src_typ = func.blocks.iter().any(|bb| {
-        bb.insns
-            .iter()
-            .any(|insn| matches!(insn.op, Opcode::SCvtF | Opcode::UCvtF) && insn.src_typ.is_some())
+        bb.insns.iter().any(|insn| {
+            matches!(insn.op, Opcode::SCvtF | Opcode::UCvtF) && insn.src_typ().is_some()
+        })
     });
     assert!(
         has_src_typ,
@@ -790,9 +790,9 @@ fn test_float_to_int_cast_has_src_typ() {
     // Find the conversion instruction and verify src_typ is set
     let func = &module.functions[0];
     let has_src_typ = func.blocks.iter().any(|bb| {
-        bb.insns
-            .iter()
-            .any(|insn| matches!(insn.op, Opcode::FCvtS | Opcode::FCvtU) && insn.src_typ.is_some())
+        bb.insns.iter().any(|insn| {
+            matches!(insn.op, Opcode::FCvtS | Opcode::FCvtU) && insn.src_typ().is_some()
+        })
     });
     assert!(
         has_src_typ,
@@ -845,7 +845,7 @@ fn test_integer_extension_has_src_typ() {
     let has_src_typ = func.blocks.iter().any(|bb| {
         bb.insns
             .iter()
-            .any(|insn| matches!(insn.op, Opcode::Sext | Opcode::Zext) && insn.src_typ.is_some())
+            .any(|insn| matches!(insn.op, Opcode::Sext | Opcode::Zext) && insn.src_typ().is_some())
     });
     assert!(has_src_typ, "Integer extension should have src_typ set");
 }
@@ -898,7 +898,7 @@ fn test_float16_to_float_conversion() {
         bb.insns.iter().any(|insn| {
             insn.op == Opcode::FCvtF
                 && insn
-                    .src_typ
+                    .src_typ()
                     .is_some_and(|t| ctx.types.kind(t) == TypeKind::Float16)
         })
     });
@@ -954,7 +954,7 @@ fn test_float_to_float16_conversion() {
         bb.insns.iter().any(|insn| {
             insn.op == Opcode::FCvtF
                 && insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| ctx.types.kind(t) == TypeKind::Float16)
         })
     });
@@ -1010,7 +1010,7 @@ fn test_float16_to_int_conversion() {
         bb.insns.iter().any(|insn| {
             insn.op == Opcode::FCvtS
                 && insn
-                    .src_typ
+                    .src_typ()
                     .is_some_and(|t| ctx.types.kind(t) == TypeKind::Float16)
         })
     });
@@ -1066,7 +1066,7 @@ fn test_int_to_float16_conversion() {
         bb.insns.iter().any(|insn| {
             insn.op == Opcode::SCvtF
                 && insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| ctx.types.kind(t) == TypeKind::Float16)
         })
     });
@@ -1458,7 +1458,7 @@ fn test_float_condition_compares_against_zero() {
         .blocks
         .iter()
         .flat_map(|b| b.insns.iter())
-        .find(|i| i.target == Some(cbr.src[0]))
+        .find(|i| i.target() == Some(cbr.src[0]))
         .expect("condition has no definition");
     assert_eq!(
         cond_def.op,
@@ -1596,7 +1596,7 @@ fn test_function_and_array_convert_from_their_address() {
             .find(|i| i.op == Opcode::Trunc)
             .unwrap_or_else(|| panic!("fn_int: no truncation\n{body:?}"));
         assert_eq!(
-            (trunc.src_size.get(), trunc.size.get()),
+            (trunc.src_size().get(), trunc.size.get()),
             (64, 32),
             "{trunc:?}"
         );
@@ -1631,10 +1631,10 @@ fn test_far_member_offset_is_folded_into_the_address() {
         assert!(!accesses.is_empty());
         for insn in accesses {
             assert!(
-                i32::try_from(insn.offset).is_ok(),
+                i32::try_from(insn.offset()).is_ok(),
                 "{name}: {:?} kept offset {}",
                 insn.op,
-                insn.offset
+                insn.offset()
             );
         }
         assert!(crate::ir::validate::validate_function(func).is_ok());
@@ -1657,7 +1657,7 @@ fn test_register_sized_struct_through_conditional_is_not_dereferenced() {
     let merged: std::collections::HashSet<PseudoId> = insns
         .iter()
         .filter(|i| matches!(i.op, Opcode::Select | Opcode::Phi))
-        .filter_map(|i| i.target)
+        .filter_map(|i| i.target())
         .collect();
     assert!(!merged.is_empty(), "expected the arms to be merged");
     for insn in insns.iter().filter(|i| i.op == Opcode::Load) {
@@ -1718,7 +1718,7 @@ fn test_float_constant_to_integer_folds_saturated() {
             .iter()
             .flat_map(|bb| bb.insns.iter())
             .filter(|i| i.op == Opcode::SetVal)
-            .filter_map(|i| f.const_val(i.target?))
+            .filter_map(|i| f.const_val(i.target()?))
             .collect()
     };
     for (name, want) in [
@@ -1847,7 +1847,7 @@ fn test_bit_counts_record_their_operand() {
         } else {
             64
         };
-        assert_eq!(insn.typ, Some(types.int_id), "{:?}", insn.op);
+        assert_eq!(insn.typ(), Some(types.int_id), "{:?}", insn.op);
         assert_eq!(
             insn.size,
             Bits::new(32),
@@ -1855,7 +1855,7 @@ fn test_bit_counts_record_their_operand() {
             insn.op
         );
         assert_eq!(insn.operand_width(), Bits::new(operand), "{:?}", insn.op);
-        assert!(insn.src_typ.is_some(), "{:?}", insn.op);
+        assert!(insn.src_typ().is_some(), "{:?}", insn.op);
     }
 }
 
@@ -1890,7 +1890,7 @@ fn test_complex_conversions_are_never_scalar() {
             if !insn.op.is_conversion() {
                 continue;
             }
-            for t in [insn.typ, insn.src_typ].into_iter().flatten() {
+            for t in [insn.typ(), insn.src_typ()].into_iter().flatten() {
                 assert!(
                     !types.is_complex(t),
                     "{}: scalar conversion of a complex value: {:?}",
@@ -1910,7 +1910,7 @@ fn test_complex_conversions_are_never_scalar() {
     assert!(
         insns
             .iter()
-            .any(|i| i.op == Opcode::SymAddr && i.target == Some(returned)),
+            .any(|i| i.op == Opcode::SymAddr && i.target() == Some(returned)),
         "r1 must return the address of its complex temporary"
     );
 }

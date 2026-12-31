@@ -1811,7 +1811,7 @@ fn test_complex_struct_member_init_stores_both_halves() {
         .flat_map(|b| b.insns.iter())
         .filter(|i| i.op == Opcode::Store)
         .filter(|i| i.size == Bits::new(64))
-        .map(|i| i.offset)
+        .map(|i| i.offset())
         .collect();
 
     // Both halves, at the base type's width. The zeroing pass emits its own
@@ -1860,7 +1860,7 @@ fn stores_of(module: &Module, name: &str) -> Vec<(i64, u32, Option<i128>)> {
     insns_of(module, name)
         .iter()
         .filter(|i| i.op == Opcode::Store)
-        .map(|i| (i.offset, i.size.get(), const_of(module, name, i.src[1])))
+        .map(|i| (i.offset(), i.size.get(), const_of(module, name, i.src[1])))
         .collect()
 }
 
@@ -2424,7 +2424,7 @@ fn test_multidim_local_char_array_brace_elided_string() {
     let stores: Vec<i64> = insns_of(&module, "f")
         .into_iter()
         .filter(|i| i.op == Opcode::Store && i.size == Bits::new(8))
-        .map(|i| i.offset)
+        .map(|i| i.offset())
         .collect();
     assert_eq!(stores, vec![0, 1, 2]);
 }

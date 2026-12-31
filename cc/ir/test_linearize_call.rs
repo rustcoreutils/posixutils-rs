@@ -85,7 +85,7 @@ fn every_return_kind_builds_one_classified_call() {
     let calls = calls(g);
     assert_eq!(calls.len(), 2);
     let (big, stop) = (calls[0], calls[1]);
-    assert_eq!(types.kind(big.typ.unwrap()), TypeKind::Pointer);
+    assert_eq!(types.kind(big.typ().unwrap()), TypeKind::Pointer);
     assert_eq!(big.size, Bits::new(64));
     assert_eq!(
         kinds(&types, big),
@@ -436,7 +436,7 @@ fn a_decaying_argument_converts_to_its_parameter() {
     for call in &calls[..2] {
         assert_eq!(kinds(&types, call), vec![TypeKind::Bool]);
         let arg = call.src[0];
-        let def = all.iter().find(|i| i.target == Some(arg)).unwrap();
+        let def = all.iter().find(|i| i.target() == Some(arg)).unwrap();
         assert!(
             def.op.is_comparison(),
             "a `_Bool` argument is a comparison, not {:?}",
@@ -476,7 +476,7 @@ fn test_darwin_returns_small_integer_vectors_in_v0() {
             .into_iter()
             .find(|i| i.op == Opcode::Call)
             .unwrap();
-        assert_eq!(types.is_float(call.typ.unwrap()), darwin, "{os:?} call");
+        assert_eq!(types.is_float(call.typ().unwrap()), darwin, "{os:?} call");
     }
 }
 

@@ -801,12 +801,12 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
-        let arg_type = insn.typ.unwrap_or(types.int_id);
+        let arg_type = insn.typ().unwrap_or(types.int_id);
         // Empty aggregates consume neither a save-area slot nor overflow bytes.
         let class = crate::abi::get_abi(&self.base.target).classify_param(arg_type, types);
         if matches!(class, crate::abi::ArgClass::Ignore) {
@@ -944,7 +944,7 @@ impl X86_64CodeGen {
 
     /// Emit byte-swap instruction for 16/32/64-bit values
     pub(super) fn emit_bswap(&mut self, insn: &Instruction, swap_size: BswapSize) {
-        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target()) else {
             return;
         };
         let op_size = match swap_size {
@@ -986,7 +986,7 @@ impl X86_64CodeGen {
     /// Emit count trailing zeros: BSF gives the index of the least
     /// significant set bit, which is the count. The result is an `int`.
     pub(super) fn emit_ctz(&mut self, insn: &Instruction, src_size: OperandSize) {
-        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target()) else {
             return;
         };
         self.emit_move(src, Reg::R10, src_size.width());
@@ -1003,7 +1003,7 @@ impl X86_64CodeGen {
     /// for a non-zero operand is BSR(x) XOR (operand_bits - 1). The result
     /// is an `int`.
     pub(super) fn emit_clz(&mut self, insn: &Instruction, src_size: OperandSize) {
-        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target()) else {
             return;
         };
         self.emit_move(src, Reg::R10, src_size.width());
@@ -1025,7 +1025,7 @@ impl X86_64CodeGen {
     /// [`popcount_sequence`] -- never `popcnt`, which is not in x86-64-v1.
     /// Works in the R10/R11 scratch pair; the result is an `int`.
     pub(super) fn emit_popcount(&mut self, insn: &Instruction, src_size: OperandSize) {
-        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target) else {
+        let (Some(&src), Some(dst)) = (insn.src.first(), insn.target()) else {
             return;
         };
         self.emit_move(src, Reg::R10, src_size.width());
@@ -1065,7 +1065,7 @@ impl X86_64CodeGen {
     /// prologue saves every callee-saved register, so the only state to
     /// re-establish is an over-aligned frame's base register.
     pub(super) fn emit_builtin_setjmp(&mut self, insn: &Instruction) {
-        let (Some(&env), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&env), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
         let cf = self.base.cf_protection;
@@ -1276,7 +1276,7 @@ impl X86_64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1341,7 +1341,7 @@ impl X86_64CodeGen {
     /// R10 is the reserved scratch; going through it keeps this the same shape
     /// as `emit_alloca`, which ends by moving %rsp into R10 as well.
     pub(super) fn emit_stack_save(&mut self, insn: &Instruction) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
         self.push_lir(X86Inst::Mov {
@@ -1360,7 +1360,7 @@ impl X86_64CodeGen {
         if self.base.branch_targets.active() {
             self.push_lir(X86Inst::Endbr64);
         }
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             let dst_loc = self.get_location(target);
             self.emit_move_to_loc(Reg::Rax, &dst_loc, Bits::new(64));
         }
@@ -1444,7 +1444,7 @@ impl X86_64CodeGen {
             Some(&n) => n,
             None => return,
         };
-        let target = insn.target;
+        let target = insn.target();
 
         // Load arguments in reverse order to avoid clobbering
         self.emit_move(n, Reg::Rdx, Bits::new(64));
@@ -1508,7 +1508,7 @@ impl X86_64CodeGen {
             Some(&n) => n,
             None => return,
         };
-        let target = insn.target;
+        let target = insn.target();
 
         // Load arguments in reverse order to avoid clobbering
         self.emit_move(n, Reg::Rdx, Bits::new(64));
@@ -1562,7 +1562,7 @@ impl X86_64CodeGen {
             Some(&n) => n,
             None => return,
         };
-        let target = insn.target;
+        let target = insn.target();
 
         // Load arguments in reverse order to avoid clobbering
         self.emit_move(n, Reg::Rdx, Bits::new(64));
@@ -1606,7 +1606,7 @@ impl X86_64CodeGen {
 
     /// Emit __builtin_frame_address(level) - return frame pointer at given level
     pub(super) fn emit_frame_address(&mut self, insn: &Instruction) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1617,7 +1617,7 @@ impl X86_64CodeGen {
 
     /// Emit __builtin_return_address(level) - return address at given level
     pub(super) fn emit_return_address(&mut self, insn: &Instruction) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };

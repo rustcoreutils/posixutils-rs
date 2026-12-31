@@ -310,7 +310,7 @@ pub(crate) trait SparseAnalysis {
     // of updates. Keep the usual order for small joins and loop headers.
     fn schedule(&mut self, func: &Function, site: Site) {
         let insn = &func.blocks[site.0].insns[site.1];
-        if insn.op == Opcode::Phi && insn.phi_list.len() > 16 {
+        if insn.op == Opcode::Phi && insn.phi_list().len() > 16 {
             self.core_mut().pending_phis.insert(site);
         } else {
             self.eval_site(func, site);
@@ -361,7 +361,7 @@ pub(crate) trait SparseAnalysis {
 
         match insn.op {
             Opcode::Br => {
-                if let Some(t) = insn.bb_true {
+                if let Some(t) = insn.bb_true() {
                     self.mark_edge(block_id, t);
                 }
             }
@@ -384,7 +384,7 @@ pub(crate) trait SparseAnalysis {
                 }
             }
             _ => {
-                let Some(target) = insn.target else {
+                let Some(target) = insn.target() else {
                     return;
                 };
                 if self.core().unfoldable.contains(&target) {
@@ -413,7 +413,7 @@ pub(crate) trait SparseAnalysis {
             // Walk backwards so sinking a folded `Phi` past remaining leading
             // `Phi`s never shifts an unvisited instruction past `i`.
             for i in (0..func.blocks[b].insns.len()).rev() {
-                let Some(target) = func.blocks[b].insns[i].target else {
+                let Some(target) = func.blocks[b].insns[i].target() else {
                     continue;
                 };
                 if self.core().unfoldable.contains(&target) {
@@ -463,7 +463,7 @@ fn taken<A: SparseAnalysis + ?Sized>(a: &A, insn: &Instruction, block: BasicBloc
     };
     let target = match insn.op {
         // A width-ambiguous constant proves nothing.
-        Opcode::Cbr => cbr_taken(v).and_then(|t| if t { insn.bb_true } else { insn.bb_false }),
+        Opcode::Cbr => cbr_taken(v).and_then(|t| if t { insn.bb_true() } else { insn.bb_false() }),
         Opcode::Switch => switch_taken(insn, v),
         _ => None,
     };
@@ -560,12 +560,12 @@ mod tests {
         let mut b0 = BasicBlock::new(entry);
         b0.add_insn(Instruction::new(Opcode::Entry));
         b0.add_insn(Instruction::cbr(c, then, els));
-        b0.children = vec![then, els];
+        b0.children = (vec![then, els]).into();
         func.add_block(b0);
         for id in [then, els] {
             let mut b = BasicBlock::new(id);
             b.add_insn(Instruction::ret(None));
-            b.parents = vec![entry];
+            b.parents = (vec![entry]).into();
             func.add_block(b);
         }
         func.entry = entry;
@@ -576,8 +576,8 @@ mod tests {
     fn wide_phi_updates_share_one_scan() {
         let mut f = branch_on(Pseudo::val(PseudoId(1), 1));
         let mut phi = Instruction::new(Opcode::Phi);
-        phi.target = Some(PseudoId(2));
-        phi.phi_list = (0..128).map(|i| (BasicBlockId(i), PseudoId(1))).collect();
+        phi.set_target(Some(PseudoId(2)));
+        *phi.phi_list_mut() = (0..128).map(|i| (BasicBlockId(i), PseudoId(1))).collect();
         f.blocks[1].insns.insert(0, phi);
         let mut solver = Probe::<false>::new(&f);
         for _ in 0..128 {
@@ -594,8 +594,8 @@ mod tests {
         assert!(Probe::<false>::new(&func).run(&mut func));
         let t = func.blocks[0].insns.last().unwrap();
         assert_eq!(t.op, Opcode::Br);
-        assert_eq!(t.bb_true, Some(BasicBlockId(2)));
-        assert_eq!(func.blocks[0].children, vec![BasicBlockId(2)]);
+        assert_eq!(t.bb_true(), Some(BasicBlockId(2)));
+        assert_eq!(func.blocks[0].children.as_slice(), &[BasicBlockId(2)]);
     }
 
     /// Cells not yet driven down are too precise, so a solve cut short by

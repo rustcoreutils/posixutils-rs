@@ -247,7 +247,7 @@ fn unwind_path(f: &Function, pad: BasicBlockId) -> Vec<String> {
         let bb = f.get_block(at).expect("a block on the path");
         out.extend(callees(bb).into_iter().map(str::to_string));
         match bb.insns.last() {
-            Some(t) if t.op == Opcode::Br => at = t.bb_true.unwrap(),
+            Some(t) if t.op == Opcode::Br => at = t.bb_true().unwrap(),
             _ => break,
         }
     }

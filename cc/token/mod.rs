@@ -21,5 +21,6 @@ pub use lexer::{
     StreamTable, TokenType, Tokenizer,
 };
 pub use preprocess::{
-    preprocess_asm_collecting, preprocess_asm_file, preprocess_collecting, PreprocessConfig,
+    preprocess_asm_collecting, preprocess_asm_file, preprocess_collecting,
+    preprocess_collecting_with_cache, HeaderCache, PreprocessConfig,
 };

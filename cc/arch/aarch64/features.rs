@@ -229,12 +229,12 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
 
-        let arg_type = insn.typ.unwrap_or(types.int_id);
+        let arg_type = insn.typ().unwrap_or(types.int_id);
         let pos = insn.pos.unwrap_or_default();
 
         // Ignore empty arguments before computing the minimum slot width.
@@ -1011,7 +1011,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let dst = match insn.target {
+        let dst = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1107,7 +1107,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let dst = match insn.target {
+        let dst = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1182,7 +1182,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let dst = match insn.target {
+        let dst = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1248,7 +1248,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let dst = match insn.target {
+        let dst = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1347,7 +1347,7 @@ impl Aarch64CodeGen {
     /// the prologue saves every callee-saved register, so the only state to
     /// re-establish is an over-aligned frame's base register.
     pub(super) fn emit_builtin_setjmp(&mut self, insn: &Instruction) {
-        let (Some(&env), Some(target)) = (insn.src.first(), insn.target) else {
+        let (Some(&env), Some(target)) = (insn.src.first(), insn.target()) else {
             return;
         };
         let resume = self.next_unique_label("sjlj_resume");
@@ -1472,7 +1472,7 @@ impl Aarch64CodeGen {
 
     /// Emit __builtin_frame_address(level) - return frame pointer at given level
     pub(super) fn emit_frame_address(&mut self, insn: &Instruction) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1483,7 +1483,7 @@ impl Aarch64CodeGen {
 
     /// Emit __builtin_return_address(level) - return address at given level
     pub(super) fn emit_return_address(&mut self, insn: &Instruction) {
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1528,7 +1528,7 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
@@ -1597,7 +1597,7 @@ impl Aarch64CodeGen {
     ///
     /// X9 is the reserved scratch, the same one `emit_alloca` moves SP into.
     pub(super) fn emit_stack_save(&mut self, insn: &Instruction) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
         self.push_lir(Aarch64Inst::Mov {
@@ -1614,7 +1614,7 @@ impl Aarch64CodeGen {
     /// indirect one, then the object to its home.
     pub(super) fn emit_landing_pad(&mut self, insn: &Instruction) {
         self.emit_jump_landing_pad();
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             let dst_loc = self.get_location(target);
             self.emit_move_to_loc(Reg::X0, &dst_loc, Bits::new(64));
         }
@@ -1661,7 +1661,7 @@ impl Aarch64CodeGen {
         });
 
         // All three return the destination pointer.
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             let dst_loc = self.get_location(target);
             self.emit_move_to_loc(Reg::X0, &dst_loc, Bits::new(64));
         }

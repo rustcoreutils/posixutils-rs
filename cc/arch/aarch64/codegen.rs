@@ -312,7 +312,7 @@ impl Aarch64CodeGen {
         {
             return None;
         }
-        let t = a.target?;
+        let t = a.target()?;
         let other = if b.src[0] == t {
             b.src[1]
         } else if b.src[1] == t {
@@ -320,7 +320,7 @@ impl Aarch64CodeGen {
         } else {
             return None;
         };
-        let Loc::Reg(dst) = self.get_location(b.target?) else {
+        let Loc::Reg(dst) = self.get_location(b.target()?) else {
             return None;
         };
         let Loc::Reg(src) = self.get_location(a.src[0]) else {
@@ -361,20 +361,20 @@ impl Aarch64CodeGen {
         if add.size.get() != 64
             || load.op != Opcode::Load
             || load.src[0] != add.src[0]
-            || load.offset != 0
+            || load.offset() != 0
             || load.is_volatile_access()
             || !matches!(load.size.get(), 32 | 64)
-            || !t.is_integer(load.typ?)
+            || !t.is_integer(load.typ()?)
         {
             return None;
         }
         let Loc::Imm(k @ -256..=255) = self.get_location(add.src[1]) else {
             return None;
         };
-        let Loc::Reg(base) = self.get_location(add.target?) else {
+        let Loc::Reg(base) = self.get_location(add.target()?) else {
             return None;
         };
-        let Loc::Reg(dst) = self.get_location(load.target?) else {
+        let Loc::Reg(dst) = self.get_location(load.target()?) else {
             return None;
         };
         if dst == base || !matches!(self.get_location(add.src[0]),Loc::Reg(r) if r!=base) {
@@ -403,8 +403,8 @@ impl Aarch64CodeGen {
         if a.op != Opcode::Load
             || !matches!(a.size.get(), 32 | 64)
             || a.is_volatile_access()
-            || a.offset != 0
-            || !types.is_integer(a.typ?)
+            || a.offset() != 0
+            || !types.is_integer(a.typ()?)
         {
             return None;
         }
@@ -417,13 +417,13 @@ impl Aarch64CodeGen {
         if b.op != Opcode::Add
             || b.size.get() != 64
             || b.src[0] != a.src[0]
-            || !single.contains(&b.target?)
+            || !single.contains(&b.target()?)
             || c.op != Opcode::Load
-            || c.src[0] != b.target?
+            || c.src[0] != b.target()?
             || c.size != a.size
-            || c.offset != 0
+            || c.offset() != 0
             || c.is_volatile_access()
-            || !types.is_integer(c.typ?)
+            || !types.is_integer(c.typ()?)
         {
             return None;
         }
@@ -431,9 +431,10 @@ impl Aarch64CodeGen {
         {
             return None;
         }
-        let (Loc::Reg(dst1), Loc::Reg(dst2)) =
-            (self.get_location(a.target?), self.get_location(c.target?))
-        else {
+        let (Loc::Reg(dst1), Loc::Reg(dst2)) = (
+            self.get_location(a.target()?),
+            self.get_location(c.target()?),
+        ) else {
             return None;
         };
         (dst1 != dst2).then_some(Aarch64Inst::Ldp {
@@ -528,12 +529,12 @@ impl Aarch64CodeGen {
             }
             if self.base.optimizing
                 && i + 1 < insns.len()
-                && insn.target.is_some_and(|t| single_use.contains(&t))
+                && insn.target().is_some_and(|t| single_use.contains(&t))
             {
                 let next = &insns[i + 1];
                 let skip = next.op == Opcode::SetVal
                     && next
-                        .target
+                        .target()
                         .is_some_and(|t| matches!(self.locations.get(t), Some(Loc::Imm(_))));
                 let j = i + 1 + usize::from(skip);
                 if let Some(pair) = insns.get(j).and_then(|b| self.fuse_pair(insn, b, types)) {
@@ -546,7 +547,7 @@ impl Aarch64CodeGen {
             }
             if i + 1 < insns.len()
                 && crate::arch::codegen::is_int_compare_op(insn.op)
-                && insn.target.is_some_and(|t| {
+                && insn.target().is_some_and(|t| {
                     single_use.contains(&t)
                         && insns[i + 1].op == Opcode::Cbr
                         && insns[i + 1].src.first() == Some(&t)
@@ -563,13 +564,13 @@ impl Aarch64CodeGen {
                 }
                 if let Some(cond) = self.emit_compare_flags(insn, types) {
                     self.emit_loc(cbr);
-                    if let Some(target) = cbr.bb_true {
+                    if let Some(target) = cbr.bb_true() {
                         self.push_lir(Aarch64Inst::BCond {
                             cond,
                             target: Label::block(&self.base.current_fn, target.0),
                         });
                     }
-                    if let Some(target) = cbr.bb_false {
+                    if let Some(target) = cbr.bb_false() {
                         self.push_lir(Aarch64Inst::B {
                             target: Label::block(&self.base.current_fn, target.0),
                         });
@@ -667,7 +668,11 @@ impl Aarch64CodeGen {
                 self.emit_condition_test(cond, scratch0);
             }
             Loc::Imm(v) => {
-                let target = if *v != 0 { insn.bb_true } else { insn.bb_false };
+                let target = if *v != 0 {
+                    insn.bb_true()
+                } else {
+                    insn.bb_false()
+                };
                 if let Some(target) = target {
                     self.push_lir(Aarch64Inst::B {
                         target: Label::block(&self.base.current_fn, target.0),
@@ -693,9 +698,9 @@ impl Aarch64CodeGen {
             }
             Loc::FImm(f, _) => {
                 let target = if !f.is_zero() {
-                    insn.bb_true
+                    insn.bb_true()
                 } else {
-                    insn.bb_false
+                    insn.bb_false()
                 };
                 if let Some(target) = target {
                     self.push_lir(Aarch64Inst::B {
@@ -706,13 +711,13 @@ impl Aarch64CodeGen {
             }
         }
 
-        if let Some(target) = insn.bb_true {
+        if let Some(target) = insn.bb_true() {
             self.push_lir(Aarch64Inst::BCond {
                 cond: CondCode::Ne,
                 target: Label::block(&self.base.current_fn, target.0),
             });
         }
-        if let Some(target) = insn.bb_false {
+        if let Some(target) = insn.bb_false() {
             self.push_lir(Aarch64Inst::B {
                 target: Label::block(&self.base.current_fn, target.0),
             });
@@ -817,7 +822,7 @@ impl Aarch64CodeGen {
         }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
-        let unsigned = insn.typ.map(|t| types.is_unsigned(t));
+        let unsigned = insn.typ().map(|t| types.is_unsigned(t));
         match crate::arch::codegen::plan_switch(&cases, switch_size, unsigned, default_bb.is_some())
         {
             crate::arch::codegen::SwitchPlan::Linear(list) => {
@@ -968,7 +973,7 @@ impl Aarch64CodeGen {
             }
 
             Opcode::Br => {
-                if let Some(target) = insn.bb_true {
+                if let Some(target) = insn.bb_true() {
                     self.push_lir(Aarch64Inst::B {
                         target: Label::block(&self.base.current_fn, target.0),
                     });
@@ -1045,7 +1050,7 @@ impl Aarch64CodeGen {
             }
 
             Opcode::SetVal => {
-                if let Some(target) = insn.target {
+                if let Some(target) = insn.target() {
                     if let Some(pseudo) = self.pseudos.get(target) {
                         match self.locations.get(target) {
                             Some(Loc::Reg(r)) => {
@@ -1060,7 +1065,7 @@ impl Aarch64CodeGen {
                                     // here and was loaded as a double's bits
                                     // into a binary128 register.
                                     let fp_size =
-                                        self.fp_size_from_type(insn.typ, insn.size, types);
+                                        self.fp_size_from_type(insn.typ(), insn.size, types);
                                     let (lo, hi) = super::float::fp_const_bits(*f, fp_size);
                                     self.emit_fp_bits(lo, hi, fp_size, v);
                                 }
@@ -1072,14 +1077,14 @@ impl Aarch64CodeGen {
             }
 
             Opcode::Copy => {
-                if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
                     // Pass the type for proper sign/zero extension
-                    self.emit_copy_with_type(src, target, insn.size, insn.typ, types);
+                    self.emit_copy_with_type(src, target, insn.size, insn.typ(), types);
                 }
             }
 
             Opcode::TlsAddr => {
-                if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
                     let dst_loc = self.get_location(target);
                     // X17 is a reserved scratch, safe when the result is on
                     // the stack. X16 is used by the sequence itself.
@@ -1097,7 +1102,7 @@ impl Aarch64CodeGen {
             }
 
             Opcode::SymAddr => {
-                if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
                     let dst_loc = self.get_location(target);
                     // Use X16 as scratch to avoid clobbering live values
                     // X16 is the intra-procedure-call scratch register (IP0)
@@ -1544,12 +1549,12 @@ impl Aarch64CodeGen {
         let (then_val, else_val) = (ops.then_val, ops.else_val);
 
         // Check if this is a floating-point select
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
+        let is_fp = insn.typ().is_some_and(|t| types.is_float(t))
             || matches!(self.get_location(then_val), Loc::VReg(_) | Loc::FImm(..))
             || matches!(self.get_location(else_val), Loc::VReg(_) | Loc::FImm(..));
 
         if is_fp {
-            self.emit_select_fp(ops, insn.typ, types);
+            self.emit_select_fp(ops, insn.typ(), types);
         } else {
             self.emit_select_int(ops);
         }

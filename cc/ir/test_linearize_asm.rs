@@ -203,7 +203,7 @@ fn test_asm_memory_operand_keeps_an_address_something_else_reads() {
     let defined: std::collections::HashSet<PseudoId> = insns
         .iter()
         .filter(|i| i.op != Opcode::Nop)
-        .filter_map(|i| i.target)
+        .filter_map(|i| i.target())
         .chain(
             func.pseudos
                 .iter()
@@ -371,7 +371,7 @@ fn test_second_tie_to_an_output_is_dropped() {
         .blocks
         .iter()
         .flat_map(|b| &b.insns)
-        .filter(|i| i.target == Some(out))
+        .filter(|i| i.target() == Some(out))
         .count();
     assert_eq!(
         target_defs, 0,

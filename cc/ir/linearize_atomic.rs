@@ -303,7 +303,7 @@ impl Linearizer<'_> {
             .with_type(access_typ)
             .with_atomic_width(width)
             .with_memory_order(order);
-        insn.src = srcs;
+        insn.src = super::SmallOps::from(srcs);
         self.emit(insn);
         target
     }
@@ -323,7 +323,7 @@ impl Linearizer<'_> {
             .with_type(self.types.bool_id)
             .with_atomic_width(width)
             .with_memory_order(order);
-        cas.src = vec![addr, exp_addr, desired];
+        cas.src = super::SmallOps::from([addr, exp_addr, desired]);
         self.emit(cas);
         ok
     }

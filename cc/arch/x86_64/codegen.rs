@@ -623,8 +623,8 @@ impl X86_64CodeGen {
         if a.op != Opcode::Load
             || !matches!(a.size.get(), 32 | 64)
             || a.is_volatile_access()
-            || a.offset != 0
-            || !types.is_integer(a.typ?)
+            || a.offset() != 0
+            || !types.is_integer(a.typ()?)
         {
             return None;
         }
@@ -633,7 +633,7 @@ impl X86_64CodeGen {
             return None;
         };
         // Read memory in the consuming instruction when no copy is needed.
-        let tmp = a.target?;
+        let tmp = a.target()?;
         if b.op != Opcode::Add || b.size != a.size || !single.contains(&tmp) {
             return None;
         }
@@ -647,7 +647,7 @@ impl X86_64CodeGen {
         let Loc::Reg(dst) = self.get_location(other) else {
             return None;
         };
-        if !matches!(self.get_location(b.target?),Loc::Reg(r) if r==dst) {
+        if !matches!(self.get_location(b.target()?),Loc::Reg(r) if r==dst) {
             return None;
         }
         Some(X86Inst::Add {
@@ -729,7 +729,7 @@ impl X86_64CodeGen {
             }
             if i + 1 < insns.len()
                 && crate::arch::codegen::is_int_compare_op(insn.op)
-                && insn.target.is_some_and(|t| {
+                && insn.target().is_some_and(|t| {
                     single_use.contains(&t)
                         && insns[i + 1].op == Opcode::Cbr
                         && insns[i + 1].src.first() == Some(&t)
@@ -746,13 +746,13 @@ impl X86_64CodeGen {
                 }
                 if let Some(cc) = self.emit_compare_flags(insn, types, Reg::R11, Reg::R10) {
                     self.emit_loc(cbr);
-                    if let Some(target) = cbr.bb_true {
+                    if let Some(target) = cbr.bb_true() {
                         self.push_lir(X86Inst::Jcc {
                             cc,
                             target: Label::block(&self.base.current_fn, target.0),
                         });
                     }
-                    if let Some(target) = cbr.bb_false {
+                    if let Some(target) = cbr.bb_false() {
                         self.push_lir(X86Inst::Jmp {
                             target: Label::block(&self.base.current_fn, target.0),
                         });
@@ -835,13 +835,13 @@ impl X86_64CodeGen {
                     dst: Reg::R10,
                 });
                 // Test result: NE if nonzero
-                if let Some(target) = insn.bb_true {
+                if let Some(target) = insn.bb_true() {
                     self.push_lir(X86Inst::Jcc {
                         cc: CondCode::Ne,
                         target: Label::block(&self.base.current_fn, target.0),
                     });
                 }
-                if let Some(target) = insn.bb_false {
+                if let Some(target) = insn.bb_false() {
                     self.push_lir(X86Inst::Jmp {
                         target: Label::block(&self.base.current_fn, target.0),
                     });
@@ -855,7 +855,11 @@ impl X86_64CodeGen {
                 self.emit_condition_test(cond, Reg::R10);
             }
             Loc::Imm(v) => {
-                let target = if *v != 0 { insn.bb_true } else { insn.bb_false };
+                let target = if *v != 0 {
+                    insn.bb_true()
+                } else {
+                    insn.bb_false()
+                };
                 if let Some(target) = target {
                     self.push_lir(X86Inst::Jmp {
                         target: Label::block(&self.base.current_fn, target.0),
@@ -879,9 +883,9 @@ impl X86_64CodeGen {
             }
             Loc::FImm(v, _) => {
                 let target = if !v.is_zero() {
-                    insn.bb_true
+                    insn.bb_true()
                 } else {
-                    insn.bb_false
+                    insn.bb_false()
                 };
                 if let Some(target) = target {
                     self.push_lir(X86Inst::Jmp {
@@ -892,13 +896,13 @@ impl X86_64CodeGen {
             }
         }
 
-        if let Some(target) = insn.bb_true {
+        if let Some(target) = insn.bb_true() {
             self.push_lir(X86Inst::Jcc {
                 cc: CondCode::Ne,
                 target: Label::block(&self.base.current_fn, target.0),
             });
         }
-        if let Some(target) = insn.bb_false {
+        if let Some(target) = insn.bb_false() {
             self.push_lir(X86Inst::Jmp {
                 target: Label::block(&self.base.current_fn, target.0),
             });
@@ -963,7 +967,7 @@ impl X86_64CodeGen {
         }
         let cases = insn.extra().switch_cases.clone();
         let default_bb = insn.extra().switch_default;
-        let unsigned = insn.typ.map(|t| types.is_unsigned(t));
+        let unsigned = insn.typ().map(|t| types.is_unsigned(t));
         match crate::arch::codegen::plan_switch(&cases, switch_size, unsigned, default_bb.is_some())
         {
             crate::arch::codegen::SwitchPlan::Linear(list) => {
@@ -1141,7 +1145,7 @@ impl X86_64CodeGen {
     }
 
     fn emit_set_val(&mut self, insn: &Instruction, types: &TypeTable) {
-        if let Some(target) = insn.target {
+        if let Some(target) = insn.target() {
             if let Some(pseudo) = self.pseudos.get(target) {
                 let target_loc = self.locations.get(target);
                 match &pseudo.kind {
@@ -1168,7 +1172,7 @@ impl X86_64CodeGen {
                         // Only emit code if the target is in an XMM register
                         // FImm locations are materialized inline at use sites
                         if let Some(Loc::Xmm(_)) = target_loc {
-                            let fmt = self.fp_format(insn.typ, insn.size, types);
+                            let fmt = self.fp_format(insn.typ(), insn.size, types);
                             self.emit_fp_const_load(target, *v, fmt);
                         }
                         // For FImm locations, do nothing - the value will be
@@ -1181,7 +1185,7 @@ impl X86_64CodeGen {
     }
 
     fn emit_sym_addr(&mut self, insn: &Instruction) {
-        if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+        if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
             let dst_loc = self.get_location(target);
             // Use R10 as scratch to avoid clobbering live values in Rax
             let dst_reg = match &dst_loc {
@@ -1249,7 +1253,7 @@ impl X86_64CodeGen {
     }
 
     fn emit_tls_addr_insn(&mut self, insn: &Instruction) {
-        if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+        if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
             let dst_loc = self.get_location(target);
             // R10 is reserved scratch, so it is safe when the result
             // lives on the stack.
@@ -1288,7 +1292,7 @@ impl X86_64CodeGen {
             }
 
             Opcode::Br => {
-                if let Some(target) = insn.bb_true {
+                if let Some(target) = insn.bb_true() {
                     self.push_lir(X86Inst::Jmp {
                         target: Label::block(&self.base.current_fn, target.0),
                     });
@@ -1386,7 +1390,7 @@ impl X86_64CodeGen {
 
             // The operand's format is its `src_typ`: `typ` is the `int`.
             Opcode::Signbit => {
-                if self.fp_format(insn.src_typ, insn.src_size, types) == FpFormat::X87Extended {
+                if self.fp_format(insn.src_typ(), insn.src_size(), types) == FpFormat::X87Extended {
                     self.emit_x87_signbit(insn);
                 } else {
                     self.emit_fp_signbit(insn, types);
@@ -1473,9 +1477,9 @@ impl X86_64CodeGen {
             Opcode::SetVal => self.emit_set_val(insn, types),
 
             Opcode::Copy => {
-                if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
                     // Pass the type to emit_copy for proper sign/zero extension
-                    self.emit_copy_with_type(src, target, insn.size, insn.typ, types);
+                    self.emit_copy_with_type(src, target, insn.size, insn.typ(), types);
                 }
             }
 
@@ -1713,12 +1717,12 @@ impl X86_64CodeGen {
         let (then_val, else_val, size) = (ops.then_val, ops.else_val, ops.width);
 
         // Check if this is a floating-point select
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
+        let is_fp = insn.typ().is_some_and(|t| types.is_float(t))
             || matches!(self.get_location(then_val), Loc::Xmm(_) | Loc::FImm(..))
             || matches!(self.get_location(else_val), Loc::Xmm(_) | Loc::FImm(..));
 
         if is_fp {
-            let fmt = self.fp_format(insn.typ, size, types);
+            let fmt = self.fp_format(insn.typ(), size, types);
             if fmt == FpFormat::X87Extended {
                 self.emit_x87_select(ops);
             } else {

@@ -59,7 +59,7 @@ const DEFAULT_INCLUDE_TRACK_CAPACITY: usize = 32;
 /// from, so a bundled header that forwards reaches the system's, and a `-I`
 /// header that forwards reaches the bundled one first. The variant order is
 /// the search order, which is what `Ord` compares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchPos {
     /// The `-iquote` directory at this index.
     IQuote(usize),
@@ -105,6 +105,7 @@ impl SearchPos {
 }
 
 /// Source of an included file
+#[derive(Clone)]
 pub enum IncludeSource {
     /// File on disk
     File(PathBuf),
@@ -507,15 +508,172 @@ pub(super) enum FileIdentity {
 }
 
 impl FileIdentity {
-    pub(super) fn of(path: &Path) -> Self {
+    pub(super) fn from_metadata(path: &Path, meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = std::fs::metadata(path) {
-                return Self::DevIno(meta.dev(), meta.ino());
-            }
+            let _ = path;
+            Self::DevIno(meta.dev(), meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self::Path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+        }
+    }
+
+    pub(super) fn of(path: &Path) -> Self {
+        if let Ok(meta) = fs::metadata(path) {
+            return Self::from_metadata(path, &meta);
         }
         Self::Path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
+/// Cache key for pre-tokenized on-disk header files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct TokenCacheKey {
+    pub(super) file_id: FileIdentity,
+    pub(super) lexer_mode: LexerMode,
+    pub(super) keep_comments: bool,
+    pub(super) trigraphs: bool,
+}
+
+/// Cache key for pre-tokenized bundled builtin headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BuiltinTokenKey {
+    pub(super) ptr: usize,
+    pub(super) len: usize,
+    pub(super) lexer_mode: LexerMode,
+    pub(super) keep_comments: bool,
+}
+
+/// Cache key for intra-TU include path resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ResolveKey {
+    pub(super) rel_dir: Option<String>,
+    pub(super) filename: PathBuf,
+    pub(super) is_system: bool,
+    pub(super) start: SearchPos,
+}
+
+/// Reusable header stat and pre-tokenized header cache.
+///
+/// Within a single translation unit this eliminates repeated `stat()` probes
+/// and avoids re-reading and re-tokenizing unguarded headers (such as X-macro
+/// `.def` files). When shared alongside a single [`crate::strings::StringTable`]
+/// across multiple source files in one `c17` invocation, headers included by
+/// earlier translation units are replayed directly from cached tokens without
+/// touching the filesystem or re-running the lexer.
+#[derive(Debug, Default)]
+pub struct HeaderCache {
+    /// Filesystem probe cache: `Some(id)` for readable non-directory files,
+    /// `None` for absent paths or directories.
+    stat_cache: HashMap<PathBuf, Option<FileIdentity>>,
+    /// `StringTable::table_id()` that `file_tokens` and `builtin_tokens` were
+    /// tokenized against; if a different table is passed, token caches reset.
+    tokens_table_id: u64,
+    /// Pre-tokenized on-disk header files (clean lex with no diagnostics).
+    file_tokens: HashMap<TokenCacheKey, Vec<Token>>,
+    /// Pre-tokenized bundled builtin headers.
+    builtin_tokens: HashMap<BuiltinTokenKey, Vec<Token>>,
+}
+
+impl HeaderCache {
+    /// Create an empty header cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Probe `path` once and cache whether it is a readable non-directory file.
+    pub(super) fn stat_file(&mut self, path: &Path) -> Option<FileIdentity> {
+        if let Some(cached) = self.stat_cache.get(path) {
+            return cached.clone();
+        }
+        let found = fs::metadata(path)
+            .ok()
+            .filter(|m| !m.is_dir())
+            .map(|meta| FileIdentity::from_metadata(path, &meta));
+        self.stat_cache.insert(path.to_path_buf(), found.clone());
+        found
+    }
+
+    fn sync_table(&mut self, idents: &IdentTable) {
+        let tid = idents.table_id();
+        if self.tokens_table_id != tid {
+            self.file_tokens.clear();
+            self.builtin_tokens.clear();
+            self.tokens_table_id = tid;
+        }
+    }
+
+    pub(super) fn get_file_tokens(
+        &mut self,
+        key: &TokenCacheKey,
+        idents: &IdentTable,
+        stream_id: u32,
+    ) -> Option<Vec<Token>> {
+        self.sync_table(idents);
+        let cached = self.file_tokens.get(key)?;
+        Some(restamp_stream(cached, stream_id))
+    }
+
+    pub(super) fn insert_file_tokens(
+        &mut self,
+        key: TokenCacheKey,
+        idents: &IdentTable,
+        tokens: &[Token],
+    ) {
+        self.sync_table(idents);
+        self.file_tokens.insert(key, tokens.to_vec());
+    }
+
+    pub(super) fn get_builtin_tokens(
+        &mut self,
+        key: &BuiltinTokenKey,
+        idents: &IdentTable,
+        stream_id: u32,
+    ) -> Option<Vec<Token>> {
+        self.sync_table(idents);
+        let cached = self.builtin_tokens.get(key)?;
+        Some(restamp_stream(cached, stream_id))
+    }
+
+    pub(super) fn insert_builtin_tokens(
+        &mut self,
+        key: BuiltinTokenKey,
+        idents: &IdentTable,
+        tokens: &[Token],
+    ) {
+        self.sync_table(idents);
+        self.builtin_tokens.insert(key, tokens.to_vec());
+    }
+}
+
+/// Clone cached tokens and attribute every token's position to `stream_id`.
+fn restamp_stream(tokens: &[Token], stream_id: u32) -> Vec<Token> {
+    let mut out = tokens.to_vec();
+    for tok in &mut out {
+        tok.pos.stream = stream_id;
+    }
+    out
+}
+
+/// Result of resolving an include path on the search chain.
+pub(super) type ResolvedInclude = (IncludeSource, Option<SearchPos>, Option<FileIdentity>);
+
+/// Either an ephemeral intra-TU cache or a caller-owned cross-TU cache.
+pub(super) enum CacheSlot<'a> {
+    Owned(HeaderCache),
+    Borrowed(&'a mut HeaderCache),
+}
+
+impl CacheSlot<'_> {
+    fn get_mut(&mut self) -> &mut HeaderCache {
+        match self {
+            CacheSlot::Owned(c) => c,
+            CacheSlot::Borrowed(c) => c,
+        }
     }
 }
 
@@ -718,6 +876,11 @@ pub struct Preprocessor<'a> {
     /// The comments `-C` and `-CC` keep, which each included file is lexed
     /// for too.
     pub(super) comments: Comments,
+    /// Shared or intra-TU header stat and tokenized-stream cache.
+    pub(super) header_cache: CacheSlot<'a>,
+    /// Intra-TU cache of resolved `#include` lookups along this preprocessor's
+    /// search chain.
+    pub(super) resolve_cache: HashMap<ResolveKey, Option<ResolvedInclude>>,
 }
 
 /// The payload prefix a marker uses when it carries a directive c17 does not
@@ -1337,6 +1500,31 @@ impl<'a> Preprocessor<'a> {
     /// `init_predefined_macros` probes the include path to decide
     /// `__STDC_NO_THREADS__`, so the list must already be the real one.
     pub fn new(target: &'a Target, filename: &str, search: &SystemSearch<'_>) -> Self {
+        Self::new_inner(
+            target,
+            filename,
+            search,
+            CacheSlot::Owned(HeaderCache::new()),
+        )
+    }
+
+    /// Create a preprocessor backed by a caller-owned [`HeaderCache`] so header
+    /// probes and tokenized streams are reused across translation units.
+    pub fn new_with_cache(
+        target: &'a Target,
+        filename: &str,
+        search: &SystemSearch<'_>,
+        cache: &'a mut HeaderCache,
+    ) -> Self {
+        Self::new_inner(target, filename, search, CacheSlot::Borrowed(cache))
+    }
+
+    fn new_inner(
+        target: &'a Target,
+        filename: &str,
+        search: &SystemSearch<'_>,
+        header_cache: CacheSlot<'a>,
+    ) -> Self {
         let current_dir = Path::new(filename)
             .parent()
             .map(|p| p.to_string_lossy().to_string())
@@ -1379,6 +1567,8 @@ impl<'a> Preprocessor<'a> {
             paste_stream: std::cell::Cell::new(None),
             in_if_condition: false,
             comments: Comments::Dropped,
+            header_cache,
+            resolve_cache: HashMap::new(),
         };
 
         // Include paths first: __STDC_NO_THREADS__ is decided by probing them.
@@ -1616,10 +1806,11 @@ impl<'a> Preprocessor<'a> {
     ///
     /// Probed rather than assumed: glibc gained it in 2.28, musl has it, and
     /// macOS still does not, so the answer varies by host even for one target.
-    fn host_has_threads_header(&self) -> bool {
+    fn host_has_threads_header(&mut self) -> bool {
+        let cache = self.header_cache.get_mut();
         self.system_include_paths
             .iter()
-            .any(|dir| Path::new(dir).join("threads.h").exists())
+            .any(|dir| cache.stat_file(&Path::new(dir).join("threads.h")).is_some())
     }
 
     pub fn define_macro(&mut self, mac: Macro) {
@@ -1654,12 +1845,12 @@ impl<'a> Preprocessor<'a> {
         let found = self.find_include_file(Path::new(path), false, false);
         self.current_dir = source_dir;
         match found {
-            Some((IncludeSource::File(found), pos)) => {
+            Some((IncludeSource::File(found), pos, cached_id)) => {
                 // A `-include` is a dependency exactly as a `#include` is.
                 self.record_dependency(&found, pos);
-                self.include_file(&found, output, idents, &hash, site, pos)
+                self.include_file(&found, cached_id, output, idents, &hash, site, pos)
             }
-            Some((IncludeSource::Builtin(content), _)) => {
+            Some((IncludeSource::Builtin(content), _, _)) => {
                 self.include_builtin(path, content, output, idents, &hash, site)
             }
             None => diag::error_args(hash.pos, "'{0}': file not found", &[path]),
@@ -1729,6 +1920,7 @@ impl<'a> Preprocessor<'a> {
         self.iquote_include_paths = chain.iquote;
         self.quote_include_paths = chain.bracket;
         self.system_include_paths = chain.system;
+        self.resolve_cache.clear();
     }
 
     /// Apply one command-line `-D` specification.
@@ -3496,7 +3688,22 @@ pub fn preprocess_collecting(
     filename: &str,
     config: &PreprocessConfig<'_>,
 ) -> (Vec<Token>, PreprocessOutcome) {
-    let mut pp = Preprocessor::new(target, filename, &config.search);
+    let mut cache = HeaderCache::new();
+    preprocess_collecting_with_cache(tokens, target, idents, filename, config, &mut cache)
+}
+
+/// Like [`preprocess_collecting`], reusing a caller-owned [`HeaderCache`] so
+/// header probes and tokenized header streams are shared across translation
+/// units in one compiler invocation.
+pub fn preprocess_collecting_with_cache(
+    tokens: Vec<Token>,
+    target: &Target,
+    idents: &mut IdentTable,
+    filename: &str,
+    config: &PreprocessConfig<'_>,
+    header_cache: &mut HeaderCache,
+) -> (Vec<Token>, PreprocessOutcome) {
+    let mut pp = Preprocessor::new_with_cache(target, filename, &config.search, header_cache);
     if let Some((date, time)) = &config.compile_time {
         pp.compile_date = date.clone();
         pp.compile_time = time.clone();

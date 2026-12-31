@@ -1195,7 +1195,7 @@ pub fn get_constraint_info_aarch64(
         // Atomic emitters use X8 for the store-exclusive status register and
         // keep source values live across the write, so only the target is
         // exempt.
-        let involved = insn.target.into_iter().collect();
+        let involved = insn.target().into_iter().collect();
         return Some((vec![Reg::X8], involved));
     }
 
@@ -1203,7 +1203,7 @@ pub fn get_constraint_info_aarch64(
         // ELF TLSDESC clobbers X0 (descriptor/result) and X1 (resolver);
         // Mach-O TLV getter preserves X1-X28 and Q0-Q31, clobbering only X0.
         let mut involved = Vec::new();
-        if let Some(t) = insn.target {
+        if let Some(t) = insn.target() {
             involved.push(t);
         }
         involved.extend(insn.src.iter().copied());
@@ -1367,7 +1367,7 @@ fn narrow_v_values(func: &Function, types: &TypeTable) -> HashSet<PseudoId> {
     let mut narrow: HashSet<PseudoId> = HashSet::new();
     let mut seen: HashSet<PseudoId> = HashSet::new();
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
-        if let Some(t) = insn.target {
+        if let Some(t) = insn.target() {
             if seen.insert(t) && insn.size > Bits::new(0) && insn.size <= Bits::new(64) {
                 narrow.insert(t);
             }
@@ -1405,7 +1405,7 @@ fn collect_pseudo_spill_bytes(func: &Function) -> HashMap<PseudoId, i32> {
     let mut map = HashMap::new();
     for block in &func.blocks {
         for insn in &block.insns {
-            if let Some(target) = insn.target {
+            if let Some(target) = insn.target() {
                 if insn.size > Bits::new(64) {
                     map.insert(target, 16);
                 } else {
@@ -2080,13 +2080,13 @@ impl RegAlloc {
         let mut multi_reg_returns: HashMap<PseudoId, TypeId> = HashMap::new();
         for insn in func.blocks.iter().flat_map(|b| &b.insns) {
             int128_pseudos.extend(crate::arch::regalloc::int128_operands(insn, types));
-            let Some(typ) = insn.typ else { continue };
+            let Some(typ) = insn.typ() else { continue };
             // A multi-register call return: complex, struct or union.
             if insn.op == Opcode::Call
                 && (types.is_complex_float(typ)
                     || matches!(types.kind(typ), TypeKind::Struct | TypeKind::Union))
             {
-                if let Some(target) = insn.target {
+                if let Some(target) = insn.target() {
                     multi_reg_returns.entry(target).or_insert(typ);
                 }
             }

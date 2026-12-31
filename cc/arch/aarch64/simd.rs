@@ -23,10 +23,10 @@ impl Aarch64CodeGen {
     /// operand where it sits when that is a V register, and writing the
     /// target's register, or V16 for a target that lives in memory.
     pub(super) fn emit_simd(&mut self, insn: &Instruction, op: SimdOp, types: &TypeTable) {
-        let Some(target) = insn.target else {
+        let Some(target) = insn.target() else {
             return;
         };
-        let vec = insn.typ.expect("a vector operation has its vector type");
+        let vec = insn.typ().expect("a vector operation has its vector type");
         let (lane, _) = types
             .vector_lanes(vec)
             .expect("a vector operation's type is a vector");

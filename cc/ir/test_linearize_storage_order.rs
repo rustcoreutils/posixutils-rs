@@ -50,7 +50,7 @@ fn ops(module: &Module, name: &str) -> Vec<Opcode> {
 fn assert_no_reversed_access(module: &Module, types: &TypeTable) {
     for func in &module.functions {
         for insn in func.blocks.iter().flat_map(|bb| bb.insns.iter()) {
-            if let (Opcode::Load | Opcode::Store, Some(t)) = (insn.op, insn.typ) {
+            if let (Opcode::Load | Opcode::Store, Some(t)) = (insn.op, insn.typ()) {
                 assert!(
                     !types.reverses_storage(t),
                     "{}: {insn:?} accesses at a reversed type",

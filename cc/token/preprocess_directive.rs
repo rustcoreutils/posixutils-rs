@@ -1212,12 +1212,13 @@ impl<'a> Preprocessor<'a> {
         let display_name = String::from_utf8_lossy(&filename);
 
         // Find and include the file
-        if let Some((source, pos)) = self.find_include_file(&file_path, is_system, is_include_next)
+        if let Some((source, pos, cached_id)) =
+            self.find_include_file(&file_path, is_system, is_include_next)
         {
             match source {
                 IncludeSource::File(path) => {
                     self.record_dependency(&path, pos);
-                    self.include_file(&path, output, idents, hash_token, site, pos);
+                    self.include_file(&path, cached_id, output, idents, hash_token, site, pos);
                 }
                 IncludeSource::Builtin(content) => {
                     self.include_builtin(&display_name, content, output, idents, hash_token, site);
@@ -1313,20 +1314,46 @@ impl<'a> Preprocessor<'a> {
     /// Find an include file, and where on the search chain it was found:
     /// `None` for one found by absolute path or beside the including file.
     pub(super) fn find_include_file(
-        &self,
+        &mut self,
         filename: &Path,
         is_system: bool,
         is_include_next: bool,
-    ) -> Option<(IncludeSource, Option<SearchPos>)> {
-        // A directory with the same name is not a header: continue searching
-        // later directories, as gcc and clang do.
-        let is_readable_file = |p: &Path| p.exists() && !p.is_dir();
+    ) -> Option<ResolvedInclude> {
+        let search_relative = !is_system && (!is_include_next || self.include_depth == 0);
+        let start = if is_include_next {
+            SearchPos::after(self.current_search_pos)
+        } else {
+            SearchPos::IQuote(0)
+        };
+        let resolve_key = ResolveKey {
+            rel_dir: search_relative.then(|| self.current_dir.clone()),
+            filename: filename.to_path_buf(),
+            is_system,
+            start,
+        };
+        if let Some(cached) = self.resolve_cache.get(&resolve_key) {
+            return cached.clone();
+        }
+
+        let found = self.find_include_file_uncached(filename, is_system, search_relative, start);
+        self.resolve_cache.insert(resolve_key, found.clone());
+        found
+    }
+
+    fn find_include_file_uncached(
+        &mut self,
+        filename: &Path,
+        is_system: bool,
+        search_relative: bool,
+        start: SearchPos,
+    ) -> Option<ResolvedInclude> {
+        let cache = self.header_cache.get_mut();
 
         // Absolute path
         if filename.is_absolute() {
             let path = filename.to_path_buf();
-            if is_readable_file(&path) {
-                return Some((IncludeSource::File(path), None));
+            if let Some(fid) = cache.stat_file(&path) {
+                return Some((IncludeSource::File(path), None, Some(fid)));
             }
             return None;
         }
@@ -1336,30 +1363,28 @@ impl<'a> Preprocessor<'a> {
         // In the primary source file (`include_depth == 0`), `#include_next`
         // and `__has_include_next` have no enclosing header to advance past,
         // so gcc and clang fall back to normal search from `current_dir`.
-        if !is_system && (!is_include_next || self.include_depth == 0) {
+        if search_relative {
             let relative_path = Path::new(&self.current_dir).join(filename);
-            if is_readable_file(&relative_path) {
-                return Some((IncludeSource::File(relative_path), None));
+            if let Some(fid) = cache.stat_file(&relative_path) {
+                return Some((IncludeSource::File(relative_path), None, Some(fid)));
             }
         }
 
         // `-I`, the bundled headers and the system directories are one ordered
         // chain (see `SearchPos`); `#include_next` resumes just past the
         // position the current file was found at.
-        let start = if is_include_next {
-            SearchPos::after(self.current_search_pos)
-        } else {
-            SearchPos::IQuote(0)
-        };
-        let search_dirs = |dirs: &[String], at: fn(usize) -> SearchPos| {
-            dirs.iter()
-                .enumerate()
-                .map(move |(i, dir)| (at(i), dir))
-                .filter(|&(pos, _)| pos >= start)
-                .find_map(|(pos, dir)| {
-                    let path = Path::new(dir).join(filename);
-                    is_readable_file(&path).then_some((IncludeSource::File(path), Some(pos)))
-                })
+        let mut search_dirs = |dirs: &[String], at: fn(usize) -> SearchPos| {
+            for (i, dir) in dirs.iter().enumerate() {
+                let pos = at(i);
+                if pos < start {
+                    continue;
+                }
+                let path = Path::new(dir).join(filename);
+                if let Some(fid) = cache.stat_file(&path) {
+                    return Some((IncludeSource::File(path), Some(pos), Some(fid)));
+                }
+            }
+            None
         };
 
         if !is_system {
@@ -1378,7 +1403,11 @@ impl<'a> Preprocessor<'a> {
         if start <= SearchPos::Bundled && self.use_builtin_headers {
             if let Some(name) = filename.to_str() {
                 if let Some(content) = builtin_headers::get_builtin_header(name, self.target.arch) {
-                    return Some((IncludeSource::Builtin(content), Some(SearchPos::Bundled)));
+                    return Some((
+                        IncludeSource::Builtin(content),
+                        Some(SearchPos::Bundled),
+                        None,
+                    ));
                 }
             }
         }
@@ -1404,8 +1433,12 @@ impl<'a> Preprocessor<'a> {
         {
             if let Some(dir) = crate::linkargs::host_include_dir() {
                 let path = Path::new(dir).join(filename);
-                if is_readable_file(&path) {
-                    return Some((IncludeSource::File(path), Some(SearchPos::HostCompiler)));
+                if let Some(fid) = cache.stat_file(&path) {
+                    return Some((
+                        IncludeSource::File(path),
+                        Some(SearchPos::HostCompiler),
+                        Some(fid),
+                    ));
                 }
             }
         }
@@ -1416,9 +1449,11 @@ impl<'a> Preprocessor<'a> {
     /// The macro guarding this file, if the file is exactly one guarded group.
     ///
     /// Requires all of: nothing before the opening directive; `#ifndef X` or
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn include_file(
         &mut self,
         path: &Path,
+        cached_id: Option<FileIdentity>,
         output: &mut Vec<Token>,
         idents: &mut IdentTable,
         hash_token: &Token,
@@ -1427,7 +1462,12 @@ impl<'a> Preprocessor<'a> {
     ) {
         // Identify file by (dev, ino) on Unix (falling back to canonical path)
         // so `#pragma once` and include guards work across hard links.
-        let file_id = super::FileIdentity::of(path);
+        let file_id = cached_id.unwrap_or_else(|| {
+            self.header_cache
+                .get_mut()
+                .stat_file(path)
+                .unwrap_or_else(|| FileIdentity::of(path))
+        });
 
         // Check for #pragma once
         if self.once_files.contains(&file_id) {
@@ -1443,37 +1483,7 @@ impl<'a> Preprocessor<'a> {
             }
         }
 
-        // Read the file first so we can check for include guards
-        let content = match fs::read(path) {
-            Ok(c) => c,
-            Err(e) => {
-                diag::error_args(
-                    hash_token.pos,
-                    "cannot read '{0}': {1}",
-                    &[&path.display().to_string(), &e.to_string()],
-                );
-                return;
-            }
-        };
-        // A byte order mark is not part of the program, in an included file
-        // any more than in the primary source.
-        let content = crate::token::lexer::strip_bom(&content).to_vec();
-
-        // Translation phase 1 applies to an included file just as it does to
-        // the primary source, and before the include-guard scan looks at it.
-        let content = if self.trigraphs {
-            crate::token::lexer::replace_trigraphs(&content).into_owned()
-        } else {
-            content
-        };
-
-        // No cycle check here. A file that includes itself under a counter
-        // guard is legal and useful, and the only thing that kept it out of a
-        // "recursive include" error before was the guard fast path guessing
-        // that it could skip the file. Depth is what bounds a real cycle, as
-        // it does for gcc.
-
-        // Check include depth
+        // Check include depth before reading or tokenizing.
         if self.include_depth >= self.max_include_depth {
             diag::error_args(
                 hash_token.pos,
@@ -1482,6 +1492,13 @@ impl<'a> Preprocessor<'a> {
             );
             return;
         }
+
+        let token_key = TokenCacheKey {
+            file_id: file_id.clone(),
+            lexer_mode: self.lexer_mode,
+            keep_comments: self.comments.lexed(),
+            trigraphs: self.trigraphs,
+        };
 
         // Save current state
         let saved_file =
@@ -1514,25 +1531,70 @@ impl<'a> Preprocessor<'a> {
         };
         diag::set_stream_system(stream_id, is_system);
 
-        // Tokenize the included file using the same shared string table
-        // Since we use the same StringTable, all StringIds are consistent
-        // and no ID remapping is needed.
-        // Use the same lexer mode as the main file (C or Assembly).
-        let tokens = {
-            let mut tokenizer =
-                Tokenizer::new_with_mode(&content, stream_id, idents, self.lexer_mode)
-                    .keeping_comments(self.comments.lexed());
-            tokenizer.tokenize()
+        // Replay pre-tokenized header from cache if available; otherwise read
+        // from disk and tokenize, caching clean results for reuse.
+        let tokens = if let Some(cached) = self
+            .header_cache
+            .get_mut()
+            .get_file_tokens(&token_key, idents, stream_id)
+        {
+            Some(cached)
+        } else {
+            match fs::read(path) {
+                Ok(raw) => {
+                    let stripped = crate::token::lexer::strip_bom(&raw);
+                    let content = if self.trigraphs {
+                        crate::token::lexer::replace_trigraphs(stripped)
+                    } else {
+                        std::borrow::Cow::Borrowed(stripped)
+                    };
+                    let err_before = diag::error_count();
+                    let warn_before = diag::warning_count();
+                    let tokens = {
+                        let mut tokenizer = Tokenizer::new_with_mode(
+                            content.as_ref(),
+                            stream_id,
+                            idents,
+                            self.lexer_mode,
+                        )
+                        .keeping_comments(self.comments.lexed());
+                        tokenizer.tokenize()
+                    };
+                    // Only cache headers whose lex produced zero diagnostics and
+                    // contained no NUL bytes or unterminated literals (whose
+                    // warnings depend on whether the includer is a system header).
+                    let clean = diag::error_count() == err_before
+                        && diag::warning_count() == warn_before
+                        && !content.as_ref().contains(&0)
+                        && !tokens.iter().any(Token::is_unterminated_literal);
+                    if clean {
+                        self.header_cache
+                            .get_mut()
+                            .insert_file_tokens(token_key, idents, &tokens);
+                    }
+                    Some(tokens)
+                }
+                Err(e) => {
+                    diag::error_args(
+                        hash_token.pos,
+                        "cannot read '{0}': {1}",
+                        &[&path.display().to_string(), &e.to_string()],
+                    );
+                    None
+                }
+            }
         };
 
-        let (preprocessed, guard) = self.preprocess_included_file(tokens, idents);
-        self.splice_included(output, preprocessed, stream_id, site);
+        if let Some(tokens) = tokens {
+            let (preprocessed, guard) = self.preprocess_included_file(tokens, idents);
+            self.splice_included(output, preprocessed, stream_id, site);
 
-        // The file has now been read through to the end by the real
-        // conditional machinery, so a surviving guard guarantees no `#else`,
-        // `#elif`, or outer token exists outside it.
-        if let Some(guard) = guard {
-            self.guarded_files.insert(file_id, guard);
+            // The file has now been read through to the end by the real
+            // conditional machinery, so a surviving guard guarantees no `#else`,
+            // `#elif`, or outer token exists outside it.
+            if let Some(guard) = guard {
+                self.guarded_files.insert(file_id, guard);
+            }
         }
 
         // Restore state
@@ -1552,7 +1614,7 @@ impl<'a> Preprocessor<'a> {
     pub(super) fn include_builtin(
         &mut self,
         name: &str,
-        content: &str,
+        content: &'static str,
         output: &mut Vec<Token>,
         idents: &mut IdentTable,
         hash_token: &Token,
@@ -1585,11 +1647,28 @@ impl<'a> Preprocessor<'a> {
         // The bundled headers are the compiler's own, gcc's system headers.
         diag::set_stream_system(stream_id, true);
 
-        // Tokenize the builtin content
-        let tokens = {
-            let mut tokenizer = Tokenizer::new(content.as_bytes(), stream_id, idents)
-                .keeping_comments(self.comments.lexed());
-            tokenizer.tokenize()
+        let builtin_key = BuiltinTokenKey {
+            ptr: content.as_ptr() as usize,
+            len: content.len(),
+            lexer_mode: LexerMode::C,
+            keep_comments: self.comments.lexed(),
+        };
+        let tokens = if let Some(cached) =
+            self.header_cache
+                .get_mut()
+                .get_builtin_tokens(&builtin_key, idents, stream_id)
+        {
+            cached
+        } else {
+            let tokens = {
+                let mut tokenizer = Tokenizer::new(content.as_bytes(), stream_id, idents)
+                    .keeping_comments(self.comments.lexed());
+                tokenizer.tokenize()
+            };
+            self.header_cache
+                .get_mut()
+                .insert_builtin_tokens(builtin_key, idents, &tokens);
+            tokens
         };
 
         let preprocessed = self.preprocess(tokens, idents);

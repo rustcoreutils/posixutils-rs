@@ -1000,7 +1000,7 @@ impl X86_64CodeGen {
             // and `_Float128 _Complex` is MEMORY. Giving either an XMM form is
             // what emitted `movt %xmm0`.
             let is_complex = insn
-                .typ
+                .typ()
                 .is_some_and(|t| types.is_complex_float(t) && complex_sse_regs(types, t) > 0);
             // `long double _Complex` is COMPLEX_X87: st(0) and st(1), never
             // XMM. It needs its own arm — `is_float` deliberately excludes
@@ -1008,7 +1008,7 @@ impl X86_64CodeGen {
             // the classification: "no SSE registers" is also what a MEMORY
             // `_Float128 _Complex` answers, and it is returned through the
             // hidden pointer, not the FPU.
-            let is_complex_x87 = insn.typ.is_some_and(|t| {
+            let is_complex_x87 = insn.typ().is_some_and(|t| {
                 types.is_complex_float(t)
                     && matches!(
                         get_abi(&self.base.target).classify_return(t, types),
@@ -1016,10 +1016,10 @@ impl X86_64CodeGen {
                     )
             });
             let is_fp = matches!(src_loc, Loc::Xmm(_) | Loc::FImm(..))
-                || insn.typ.is_some_and(|t| types.is_float(t));
+                || insn.typ().is_some_and(|t| types.is_float(t));
 
             // Check if return type is a struct/union
-            let ret_typ = insn.typ;
+            let ret_typ = insn.typ();
             let is_struct_or_union = ret_typ.is_some_and(|t| {
                 let kind = types.kind(t);
                 kind == TypeKind::Struct || kind == TypeKind::Union
@@ -1197,7 +1197,7 @@ impl X86_64CodeGen {
                     self.emit_move(*src, Reg::Rax, ret_size);
                 }
             } else if let Some(classes) = insn
-                .typ
+                .typ()
                 .filter(|t| types.is_complex_integer(*t))
                 .and_then(|t| crate::abi::struct_param_classes(t, types))
             {
@@ -1233,7 +1233,7 @@ impl X86_64CodeGen {
                 // - float _Complex (8 bytes): packed in XMM0 (real in low 32, imag in high 32)
                 // - double _Complex (16 bytes): real in XMM0, imag in XMM1
                 let (fp_size, imag_offset) =
-                    complex_fp_info(types, &self.base.target, insn.typ.unwrap());
+                    complex_fp_info(types, &self.base.target, insn.typ().unwrap());
                 let is_float_complex = fp_size == FpFormat::Binary32;
 
                 match src_loc {
@@ -1304,7 +1304,7 @@ impl X86_64CodeGen {
                 // Real in st(0), imaginary in st(1). The x87 register file is
                 // a stack, so push the imaginary part first and the real part
                 // second to leave them in that order.
-                let base = types.complex_base(insn.typ.unwrap());
+                let base = types.complex_base(insn.typ().unwrap());
                 let imag_off = types.value_bits(base).bytes_exact() as i64;
                 let base_addr = self.address_of_pseudo(*src);
                 self.push_lir(X86Inst::X87Load {
@@ -1322,7 +1322,7 @@ impl X86_64CodeGen {
             } else if is_fp {
                 // Check for long double - return in ST(0) per x86-64 ABI
                 let is_longdouble = insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| types.kind(t) == TypeKind::LongDouble);
                 if is_longdouble {
                     // Load long double to x87 ST(0) for return
@@ -1330,7 +1330,7 @@ impl X86_64CodeGen {
                     self.push_lir(X86Inst::X87Load { addr: src_addr });
                 } else {
                     // Use type-aware size for FP return
-                    let fp_typ = insn.typ.expect("FP return must have type");
+                    let fp_typ = insn.typ().expect("FP return must have type");
                     let fp_size = types.value_bits(fp_typ).max(Bits::new(32));
                     let fp_fmt = self.fp_format(Some(fp_typ), fp_size, types);
                     self.emit_fp_move(*src, XmmReg::Xmm0, fp_fmt);

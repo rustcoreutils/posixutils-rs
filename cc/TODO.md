@@ -79,7 +79,7 @@ These fixes can proceed independently of broad source reorganization.
   hosted startup, termination, header inclusion, runtime services,
   translation limits, constant expressions and constraint boundaries.
   See the [index](conformance.md) for target scope and remaining checks.
-- [ ] **B5 — Close the inventory gaps.** Resolve mandatory gaps with focused
+- [x] **B5 — Close the inventory gaps.** Resolve mandatory gaps with focused
   tests. For optional facilities implement the advertised semantics or
   narrow the claim and test the fallback. Document target choices and
   dependencies. A green application build cannot waive a required clause.

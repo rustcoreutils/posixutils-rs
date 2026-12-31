@@ -33,9 +33,9 @@
 //
 //   I4 — NO PLACEHOLDER SURVIVES LOWERING
 //        `ConstantP`, `ObjectSize` and `VaArgPackLen` stand for a value
-//        something downstream resolves. Neither backend knows them, and both
-//        end their opcode match in a catch-all, so one left in an emitted
-//        function would be dropped in silence and its target left undefined.
+//        something downstream resolves. Both backends have exhaustive
+//        `emit_insn` matches that reject unresolved placeholders; I4 catches
+//        any surviving placeholder at the lowering boundary instead.
 //        Checked after lowering only; a function codegen skips is exempt.
 //
 //   I5 — A MEMORY ACCESS OTHER THAN A `Load` HAS SIDE EFFECTS
@@ -109,12 +109,27 @@
 //        last instruction before its block's terminator, so that nothing the
 //        block computes after the call appears available in the pad.
 //
+//   I15 — CALL ARGUMENT METADATA AND CALLEE SHAPE AGREE
+//        A `Call` instruction carries matching `src`, `arg_types`, and ABI
+//        argument counts, and its callee operand matches direct vs indirect
+//        call form.
+//
+//   I16 — SSA USES ARE DOMINATED BY THEIR DEFINITIONS
+//        Every SSA use in a reachable block is dominated by its defining
+//        instruction (with phi operands checked at their predecessor edge).
+//        Checked in SSA form only.
+//
+//   FORM — FUNCTION IR FORM MATCHES THE VALIDATION STAGE
+//        `Function::ir_form` agrees with the requested [`Stage`] (`Ssa` vs
+//        `Lowered`).
+//
 // I2 and I5 hold for every program or for none: `Opcode::has_side_effects`
 // is derived from `may_access_memory`, and unit tests in `ir/mod.rs` check
-// both over `Opcode::ALL`. The validator checks the other twelve.
+// both over `Opcode::ALL`. The validator checks the other fourteen plus
+// `FORM`.
 //
 // The validator runs always, in every build, through [`verify`]: after
-// linearization, after optimization, and after lowering. It is one walk over
+// linearization, TLS expansion, optimization, target mapping, and lowering.
 // the instructions, checking each where it stands, plus what can only be
 // answered once the walk is done: a pseudo defined twice, the parent lists,
 // and the `PhiSource` behind each phi operand. A structural error it catches

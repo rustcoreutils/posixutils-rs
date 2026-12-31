@@ -2426,7 +2426,7 @@ impl RegAlloc {
     }
 
     /// Check the finished assignment against exact liveness; see
-    /// [`crate::arch::regalloc::verify_assignment`]. A debug build only.
+    /// [`crate::arch::regalloc::verify_assignment`]. Runs in every build.
     ///
     /// What this backend tells the verifier: where each location is -- a V
     /// register as its low and high halves, the high one only for a value

@@ -11,7 +11,7 @@
 // Both allocators end with every pseudo bound to a location. Nothing in the
 // assembly says when two of those bindings collide -- a value read back from
 // a register another value was written into is a silent miscompile -- so in
-// a debug build each function's assignment is checked against exact liveness
+// every build each function's assignment is checked against exact liveness
 // before code is generated from it.
 //
 // The liveness is the allocator's own: the per-block live-out sets of

@@ -6,21 +6,23 @@ minimize the amount of code we must maintain, and make the flow of data
 and control easy to follow. Avoid pathological compilation and generated
 code. Peak speed is secondary.
 
-**Status** — Native code generation works on x86-64 and AArch64. There
-are known conformance gaps. See the [architecture audit](audit.md) for
-reproducers and the [finish plan](TODO.md) for acceptance criteria.
-Use `c17 --strict` for C17 translation and namespace rules and pedantic
-diagnostics. This mode is under development. It enables all nine trigraphs
-before splicing, defines `__STRICT_ANSI__`, protects ordinary names such
-as `linux`, `unix`, `typeof` and `asm`, and requires declarations for bare
-library calls. Pass it to both steps when compiling via `-E` and `.i`.
-Plain `c17` retains its compatibility defaults.
+**Status** — Native code generation and hosted C17 compilation work on
+Linux x86-64, Linux AArch64 and macOS arm64. Use `c17 --strict` for C17
+translation and namespace rules and pedantic extension diagnostics. It
+enables all nine trigraphs before splicing, defines `__STRICT_ANSI__`,
+protects ordinary names such as `linux`, `unix`, `typeof` and `asm`, and
+requires declarations for bare library calls. Pass `--strict` to both steps
+when compiling via `-E` and `.i`. Plain `c17` retains its compatibility
+defaults. See [implementation-defined behavior](IMPLEMENTATION.md) for
+Annex J.3 choices, per-ABI numeric limits and host dependencies, and
+[conformance inventory](conformance.md) for per-clause test evidence.
 
 Under `--strict`, supported extensions such as zero-length arrays,
 `sizeof(void)`, statement expressions, range designators and binary
-constants produce warnings. Add `-pedantic-errors` to reject them.
-System header warnings follow the existing suppression rules. See
-[the diagnostic tests](tests/driver/conformance.rs) for the checked cases.
+constants produce warnings unless marked with GNU `__extension__`. Add
+`-pedantic-errors` to reject them. System header warnings follow the
+existing suppression rules. See [the diagnostic tests](tests/driver/conformance.rs)
+and [gap regressions](tests/driver/conformance_gaps.rs) for the checked cases.
 
 ## Build and inspect
 
@@ -67,9 +69,10 @@ locations.
   is qualified across the compiler and host math library.
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
-  Later revisions are rejected. `-pedantic` is incomplete. Trigraph
-  replacement requires `--trigraphs` or `--strict`. In compatibility
-  mode some predefined names can collide with user identifiers.
+  Later revisions are rejected. Trigraph replacement requires `--trigraphs`
+  or `--strict`. In compatibility mode some predefined names can collide
+  with user identifiers; `--strict` isolates the standard namespace and
+  diagnoses compatibility extensions (`-pedantic-errors` rejects them).
 - Linux and macOS are the primary environments. `target.rs` also models
   FreeBSD. Parsing a triple, emitting assembly, and passing native runtime
   tests are separate levels of evidence.

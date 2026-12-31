@@ -1508,6 +1508,8 @@ impl<'a> Preprocessor<'a> {
         )
     }
 
+    /// Create a preprocessor backed by a caller-owned [`HeaderCache`] so header
+    /// probes and tokenized streams are reused across translation units.
     pub fn new_with_cache(
         target: &'a Target,
         filename: &str,

@@ -77,16 +77,37 @@ use std::ops::{Deref, DerefMut};
 /// avoiding heap allocation for >99% of CFG edges.
 pub type BlockList = SmallVec<[BasicBlockId; 4]>;
 
+/// Internal representation of [`SmallOps`]; private so callers can never
+/// construct an inline variant with `len > 3`.
+#[derive(Debug, Clone)]
+enum SmallOpsRepr {
+    Inline {
+        ops: [PseudoId; 3],
+        len: u8,
+    },
+    #[expect(
+        clippy::box_collection,
+        reason = "keeps SmallOps at 16 bytes so Instruction fits in a 64-byte cache line"
+    )]
+    Heap(Box<Vec<PseudoId>>),
+}
+
 /// Inline-first operand list for [`Instruction::src`].
 ///
 /// Holds up to 3 `PseudoId` operands inline in 16 bytes with zero heap
 /// allocation, spilling to a boxed `Vec` only for 4+ operands (wide calls or
 /// inline assembly).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SmallOps {
-    Inline { ops: [PseudoId; 3], len: u8 },
-    Heap(Box<Vec<PseudoId>>),
+#[derive(Debug, Clone)]
+pub struct SmallOps(SmallOpsRepr);
+
+impl PartialEq for SmallOps {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
 }
+
+impl Eq for SmallOps {}
 
 impl Default for SmallOps {
     #[inline]
@@ -99,10 +120,15 @@ impl SmallOps {
     /// Empty inline operand list.
     #[inline]
     pub const fn new() -> Self {
-        Self::Inline {
+        Self(SmallOpsRepr::Inline {
             ops: [PseudoId(0); 3],
             len: 0,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(self.0, SmallOpsRepr::Inline { .. })
     }
 
     /// Build from a slice, keeping `<= 3` operands inline.
@@ -111,38 +137,38 @@ impl SmallOps {
         if slice.len() <= 3 {
             let mut ops = [PseudoId(0); 3];
             ops[..slice.len()].copy_from_slice(slice);
-            Self::Inline {
+            Self(SmallOpsRepr::Inline {
                 ops,
                 len: slice.len() as u8,
-            }
+            })
         } else {
-            Self::Heap(Box::new(slice.to_vec()))
+            Self(SmallOpsRepr::Heap(Box::new(slice.to_vec())))
         }
     }
 
     /// Append an operand, spilling to the heap only on the 4th element.
     #[inline]
     pub fn push(&mut self, p: PseudoId) {
-        match self {
-            Self::Inline { ops, len } if usize::from(*len) < 3 => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } if usize::from(*len) < 3 => {
                 ops[usize::from(*len)] = p;
                 *len += 1;
             }
-            Self::Inline { ops, len } => {
+            SmallOpsRepr::Inline { ops, len } => {
                 let mut v = Vec::with_capacity(4);
                 v.extend_from_slice(&ops[..usize::from(*len)]);
                 v.push(p);
-                *self = Self::Heap(Box::new(v));
+                self.0 = SmallOpsRepr::Heap(Box::new(v));
             }
-            Self::Heap(v) => v.push(p),
+            SmallOpsRepr::Heap(v) => v.push(p),
         }
     }
 
     /// Remove and return the last operand, if any.
     #[inline]
     pub fn pop(&mut self) -> Option<PseudoId> {
-        match self {
-            Self::Inline { ops, len } => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
                 if *len == 0 {
                     None
                 } else {
@@ -150,36 +176,36 @@ impl SmallOps {
                     Some(ops[usize::from(*len)])
                 }
             }
-            Self::Heap(v) => v.pop(),
+            SmallOpsRepr::Heap(v) => v.pop(),
         }
     }
 
     /// Remove all operands.
     #[inline]
     pub fn clear(&mut self) {
-        match self {
-            Self::Inline { len, .. } => *len = 0,
-            Self::Heap(v) => v.clear(),
+        match &mut self.0 {
+            SmallOpsRepr::Inline { len, .. } => *len = 0,
+            SmallOpsRepr::Heap(v) => v.clear(),
         }
     }
 
     /// Shorten to at most `new_len` operands.
     #[inline]
     pub fn truncate(&mut self, new_len: usize) {
-        match self {
-            Self::Inline { len, .. } => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { len, .. } => {
                 if new_len < usize::from(*len) {
                     *len = new_len as u8;
                 }
             }
-            Self::Heap(v) => v.truncate(new_len),
+            SmallOpsRepr::Heap(v) => v.truncate(new_len),
         }
     }
 
     /// Retain only operands matching `f`.
     pub fn retain(&mut self, mut f: impl FnMut(&PseudoId) -> bool) {
-        match self {
-            Self::Inline { ops, len } => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
                 let old_len = usize::from(*len);
                 let mut write = 0;
                 for read in 0..old_len {
@@ -190,14 +216,14 @@ impl SmallOps {
                 }
                 *len = write as u8;
             }
-            Self::Heap(v) => v.retain(f),
+            SmallOpsRepr::Heap(v) => v.retain(f),
         }
     }
 
     /// Insert `p` at `index`.
     pub fn insert(&mut self, index: usize, p: PseudoId) {
-        match self {
-            Self::Inline { ops, len } if usize::from(*len) < 3 => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } if usize::from(*len) < 3 => {
                 let n = usize::from(*len);
                 assert!(index <= n, "SmallOps::insert index out of bounds");
                 for i in (index..n).rev() {
@@ -206,20 +232,20 @@ impl SmallOps {
                 ops[index] = p;
                 *len += 1;
             }
-            Self::Inline { ops, len } => {
+            SmallOpsRepr::Inline { ops, len } => {
                 let mut v = Vec::with_capacity(4);
                 v.extend_from_slice(&ops[..usize::from(*len)]);
                 v.insert(index, p);
-                *self = Self::Heap(Box::new(v));
+                self.0 = SmallOpsRepr::Heap(Box::new(v));
             }
-            Self::Heap(v) => v.insert(index, p),
+            SmallOpsRepr::Heap(v) => v.insert(index, p),
         }
     }
 
     /// Remove and return the operand at `index`.
     pub fn remove(&mut self, index: usize) -> PseudoId {
-        match self {
-            Self::Inline { ops, len } => {
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => {
                 let n = usize::from(*len);
                 assert!(index < n, "SmallOps::remove index out of bounds");
                 let out = ops[index];
@@ -229,7 +255,7 @@ impl SmallOps {
                 *len -= 1;
                 out
             }
-            Self::Heap(v) => v.remove(index),
+            SmallOpsRepr::Heap(v) => v.remove(index),
         }
     }
 
@@ -244,18 +270,18 @@ impl SmallOps {
     /// View as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[PseudoId] {
-        match self {
-            Self::Inline { ops, len } => &ops[..usize::from(*len)],
-            Self::Heap(v) => v.as_slice(),
+        match &self.0 {
+            SmallOpsRepr::Inline { ops, len } => &ops[..usize::from(*len)],
+            SmallOpsRepr::Heap(v) => v.as_slice(),
         }
     }
 
     /// View as a mutable slice.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [PseudoId] {
-        match self {
-            Self::Inline { ops, len } => &mut ops[..usize::from(*len)],
-            Self::Heap(v) => v.as_mut_slice(),
+        match &mut self.0 {
+            SmallOpsRepr::Inline { ops, len } => &mut ops[..usize::from(*len)],
+            SmallOpsRepr::Heap(v) => v.as_mut_slice(),
         }
     }
 }
@@ -288,7 +314,7 @@ impl From<Vec<PseudoId>> for SmallOps {
         if v.len() <= 3 {
             Self::from_slice(&v)
         } else {
-            Self::Heap(Box::new(v))
+            Self(SmallOpsRepr::Heap(Box::new(v)))
         }
     }
 }
@@ -347,9 +373,9 @@ impl IntoIterator for SmallOps {
     type Item = PseudoId;
     type IntoIter = SmallOpsIntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        match self {
-            SmallOps::Inline { ops, len } => SmallOpsIntoIter::Inline { ops, pos: 0, len },
-            SmallOps::Heap(v) => SmallOpsIntoIter::Heap(v.into_iter()),
+        match self.0 {
+            SmallOpsRepr::Inline { ops, len } => SmallOpsIntoIter::Inline { ops, pos: 0, len },
+            SmallOpsRepr::Heap(v) => SmallOpsIntoIter::Heap(v.into_iter()),
         }
     }
 }
@@ -2198,14 +2224,6 @@ pub struct AsmData {
 
 // Instruction
 
-/// Every `PseudoId` slot of an [`Instruction`] that [`Instruction::mentioned`]
-/// reads, as an iterator of references: target, sources, indirect call
-/// target, phi operands, then asm outputs and inputs. Expanded once over a
-/// shared instruction and once (with `mut`) over a unique one, so the walk
-/// that reads the slots and the walk that rewrites them are one list.
-///
-/// The order is the inliner's: it allocates a caller pseudo for each callee
-/// pseudo in the order it first meets them.
 /// Every `PseudoId` slot of an [`Instruction`] that [`Instruction::uses`]
 /// reads: `src`, `phi_list` (except on `PhiSource`, where `phi_list` is a
 /// back-pointer to the defining `Phi`), `indirect_target`, and inline-asm
@@ -2398,6 +2416,8 @@ mod insn_repr {
     const _: () = {
         assert!(std::mem::size_of::<SmallOps>() == 16);
         assert!(std::mem::size_of::<InsnPayload>() == 12);
+        assert!(std::mem::size_of::<Instruction>() <= 64);
+        #[cfg(target_pointer_width = "64")]
         assert!(std::mem::size_of::<Instruction>() == 64);
     };
 
@@ -3209,9 +3229,10 @@ impl Instruction {
     /// model reads as an escape rather than as nothing.
     ///
     /// If a field that can hold a `PseudoId` is ever added to `Instruction`,
-    /// it must be added to `mention_slots`, which this walks, or an address
-    /// escapes invisibly. The one field left out is `lifetime_of`: a
-    /// lifetime marker is out of band, and is not a mention of its local.
+    /// it must be added to both [`Self::mentioned`] and
+    /// [`Self::for_each_pseudo_mut`], or an address escapes invisibly. The one
+    /// field left out is `lifetime_of`: a lifetime marker is out of band, and
+    /// is not a mention of its local.
     pub fn mentions(&self, id: PseudoId) -> bool {
         self.mentioned().any(|p| p == id)
     }
@@ -3245,8 +3266,8 @@ impl Instruction {
     /// `LifetimeEnd` names.
     ///
     /// That last one is the only `PseudoId` field `mentioned` leaves out (see
-    /// [`Self::mentions`]), but renaming the local renames it too. Built on
-    /// the same slot walk as `mentioned`, so the two cannot drift apart.
+    /// [`Self::mentions`]), but renaming the local renames it too. Keep this
+    /// slot order in sync with [`Self::mentioned`].
     pub fn for_each_pseudo_mut(&mut self, mut f: impl FnMut(&mut PseudoId)) {
         if let Some(mut t) = self.target() {
             f(&mut t);
@@ -6936,6 +6957,8 @@ mod tests {
     fn test_an_instruction_keeps_its_rare_fields_out_of_line() {
         let size = std::mem::size_of::<Instruction>();
         eprintln!("size_of::<Instruction>() = {size}");
+        assert!(size <= 64, "{size}");
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(size, 64, "{size}");
     }
 
@@ -6943,17 +6966,17 @@ mod tests {
     fn test_small_ops_inline_and_heap_transitions() {
         let mut ops = SmallOps::new();
         assert!(ops.is_empty());
-        assert!(matches!(ops, SmallOps::Inline { .. }));
+        assert!(ops.is_inline());
 
         ops.push(PseudoId(1));
         ops.push(PseudoId(2));
         ops.push(PseudoId(3));
-        assert!(matches!(ops, SmallOps::Inline { .. }));
+        assert!(ops.is_inline());
         assert_eq!(ops.as_slice(), &[PseudoId(1), PseudoId(2), PseudoId(3)]);
 
         // 4th operand spills to heap cleanly.
         ops.push(PseudoId(4));
-        assert!(matches!(ops, SmallOps::Heap(_)));
+        assert!(!ops.is_inline());
         assert_eq!(
             ops.as_slice(),
             &[PseudoId(1), PseudoId(2), PseudoId(3), PseudoId(4)]
@@ -6967,10 +6990,17 @@ mod tests {
         ops.truncate(1);
         assert_eq!(ops.as_slice(), &[PseudoId(1)]);
 
-        // Inline insert/remove/retain/pop path.
+        // A Heap-backed SmallOps shrunk to <= 3 elements must equal an Inline
+        // SmallOps with the same slice (matching Hash).
+        let fresh_one = SmallOps::from([PseudoId(1)]);
+        assert!(!ops.is_inline() && fresh_one.is_inline());
+        assert_eq!(ops, fresh_one);
+
+        // Inline insert/remove/retain/pop/clear path: stale trailing slots must
+        // never affect PartialEq against a freshly built SmallOps.
         let mut inline = SmallOps::from([PseudoId(10), PseudoId(20)]);
         inline.insert(1, PseudoId(15));
-        assert!(matches!(inline, SmallOps::Inline { .. }));
+        assert!(inline.is_inline());
         assert_eq!(
             inline.as_slice(),
             &[PseudoId(10), PseudoId(15), PseudoId(20)]
@@ -6978,6 +7008,9 @@ mod tests {
         assert_eq!(inline.remove(1), PseudoId(15));
         inline.retain(|p| p.0 >= 20);
         assert_eq!(inline.as_slice(), &[PseudoId(20)]);
+        assert_eq!(inline, SmallOps::from([PseudoId(20)]));
+        inline.clear();
+        assert_eq!(inline, SmallOps::new());
     }
 
     #[test]

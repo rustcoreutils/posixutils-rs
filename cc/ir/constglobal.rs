@@ -239,7 +239,7 @@ fn foldable_load(
     if insn.is_volatile_access() {
         return None;
     }
-    let loc = am.resolve(func, insn.src[0], insn.offset, insn.size, insn.typ);
+    let loc = am.resolve(func, insn.src[0], insn.offset(), insn.size, insn.typ());
     scalar_load(types, &known.scalars, insn, &loc)
         .or_else(|| element_load(types, &known.aggregates, insn, &loc))
         .or_else(|| byte_load(types, &known.bytes, insn, &loc))
@@ -261,7 +261,7 @@ fn element_load(
     insn: &Instruction,
     loc: &MemLoc,
 ) -> Option<ConstValue> {
-    let typ = insn.typ?;
+    let typ = insn.typ()?;
     if !(types.is_integer(typ) || types.kind(typ) == TypeKind::Pointer) {
         return None;
     }
@@ -378,7 +378,7 @@ fn scalar_load(
 
     // A type pun -- `*(long *)&one` -- would be answered with the bits read
     // the wrong way round.
-    if !same_register_file(types, Some(g.typ), insn.typ) {
+    if !same_register_file(types, Some(g.typ), insn.typ()) {
         return None;
     }
 
@@ -397,7 +397,7 @@ fn byte_load(
     insn: &Instruction,
     loc: &MemLoc,
 ) -> Option<ConstValue> {
-    let typ = insn.typ?;
+    let typ = insn.typ()?;
     if insn.size != Bits::new(8) || !types.is_integer(typ) || types.kind(typ) == TypeKind::Bool {
         return None;
     }
@@ -469,8 +469,8 @@ mod tests {
     fn module_loading_through_address(global: GlobalDef, types: &TypeTable, offset: i64) -> Module {
         let mut m = module_loading(global, types, types.int_id);
         let b0 = &mut m.functions[0].blocks[0];
-        b0.insns[1].src = vec![PseudoId(2)];
-        b0.insns[1].offset = offset;
+        b0.insns[1].src = (vec![PseudoId(2)]).into();
+        b0.insns[1].set_offset(offset);
         b0.insns.insert(
             1,
             Instruction::sym_addr(PseudoId(2), PseudoId(0), types.int_id),
@@ -624,7 +624,7 @@ mod tests {
             .with_target(PseudoId(1))
             .with_src(PseudoId(2))
             .with_type_and_size(typ, Bits::new(size));
-        load.offset = offset;
+        load.set_offset(offset);
         b0.add_insn(load);
         b0.add_insn(Instruction::ret(Some(PseudoId(1))));
         func.add_block(b0);
@@ -719,7 +719,7 @@ mod tests {
         let g = const_global("table", types.int_id, init);
         let mut m = module_loading_through_address(g, &types, offset);
         let load = &mut m.functions[0].blocks[0].insns[2];
-        load.typ = Some(typ);
+        load.set_typ(Some(typ));
         load.size = Bits::new(size);
         let known = KnownGlobals::collect(&m, &types);
         run(&mut m.functions[0], &types, &known);
@@ -766,7 +766,7 @@ mod tests {
         let mut m = module_loading(g, &types, types.long_id);
         // Narrow the load to half the object.
         m.functions[0].blocks[0].insns[1].size = Bits::new(32);
-        m.functions[0].blocks[0].insns[1].typ = Some(types.int_id);
+        m.functions[0].blocks[0].insns[1].set_typ(Some(types.int_id));
         assert_eq!(fold(&mut m, &types).0, Opcode::Load);
     }
 }

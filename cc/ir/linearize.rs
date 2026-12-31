@@ -1480,7 +1480,7 @@ impl<'a> Linearizer<'a> {
         }
 
         let mut phisrc = Instruction::phi_source(phisrc_pseudo, value, typ, size);
-        phisrc.phi_list = vec![(phi_bb, phi_target)];
+        *phisrc.phi_list_mut() = vec![(phi_bb, phi_target)];
         if let Some(pos) = self.state.current_pos {
             phisrc.pos = Some(pos);
         }
@@ -1546,7 +1546,7 @@ impl<'a> Linearizer<'a> {
             return insn;
         }
         if insn.addr_space == AddressSpace::Generic {
-            if let Some(typ) = insn.typ {
+            if let Some(typ) = insn.typ() {
                 insn.addr_space = self.types.address_space(typ);
             }
         }
@@ -1562,7 +1562,7 @@ impl<'a> Linearizer<'a> {
             insn.is_volatile = true;
             return insn;
         }
-        if let Some(typ) = insn.typ {
+        if let Some(typ) = insn.typ() {
             insn.is_volatile = self.types.contains_volatile(typ);
         }
         insn
@@ -1580,15 +1580,15 @@ impl<'a> Linearizer<'a> {
     /// [`Instruction::displacement`] can rely on the result
     /// (`validate.rs` I6 checks it).
     fn displacement_in_range(&mut self, mut insn: Instruction) -> Instruction {
-        if !insn.op.addresses_memory() || i32::try_from(insn.offset).is_ok() {
+        if !insn.op.addresses_memory() || i32::try_from(insn.offset()).is_ok() {
             return insn;
         }
         let Some(&base) = insn.src.first() else {
             return insn;
         };
         let base = self.rvalue_addr(base, self.types.char_id);
-        insn.src[0] = self.offset_address(base, insn.offset);
-        insn.offset = 0;
+        insn.src[0] = self.offset_address(base, insn.offset());
+        insn.set_offset(0);
         insn
     }
 
@@ -1717,8 +1717,8 @@ impl<'a> Linearizer<'a> {
             };
 
             let mut insn = Instruction::unop(opcode, result, val, to_typ, to_size);
-            insn.src_size = from_size;
-            insn.src_typ = Some(from_typ);
+            insn.set_src_size(from_size);
+            insn.set_src_typ(Some(from_typ));
             self.emit(insn);
             return if from_float && !to_float {
                 self.maybe_narrow_converted_bitfield(result, from_typ, to_typ)
@@ -1744,14 +1744,14 @@ impl<'a> Linearizer<'a> {
                 Opcode::Sext
             };
             let mut insn = Instruction::unop(opcode, result, val, to_typ, to_size);
-            insn.src_size = from_size;
-            insn.src_typ = Some(from_typ);
+            insn.set_src_size(from_size);
+            insn.set_src_typ(Some(from_typ));
             self.emit(insn);
         } else {
             // Truncating
             let mut insn = Instruction::unop(Opcode::Trunc, result, val, to_typ, to_size);
-            insn.src_size = from_size;
-            insn.src_typ = Some(from_typ);
+            insn.set_src_size(from_size);
+            insn.set_src_typ(Some(from_typ));
             self.emit(insn);
         }
 
@@ -3826,8 +3826,8 @@ impl<'a> Linearizer<'a> {
                 .with_target(result)
                 .with_src(src)
                 .with_type_and_size(cast_type, dst_size);
-            insn.src_size = self.types.value_bits(src_type);
-            insn.src_typ = Some(src_type);
+            insn.set_src_size(self.types.value_bits(src_type));
+            insn.set_src_typ(Some(src_type));
             self.emit(insn);
             result
         } else if !src_is_float && dst_is_float {
@@ -3844,8 +3844,8 @@ impl<'a> Linearizer<'a> {
                 .with_target(result)
                 .with_src(src)
                 .with_type_and_size(cast_type, dst_size);
-            insn.src_size = self.types.value_bits(src_type);
-            insn.src_typ = Some(src_type);
+            insn.set_src_size(self.types.value_bits(src_type));
+            insn.set_src_typ(Some(src_type));
             self.emit(insn);
             result
         } else if src_is_float && dst_is_float {
@@ -3864,8 +3864,8 @@ impl<'a> Linearizer<'a> {
                     .with_target(result)
                     .with_src(src)
                     .with_type_and_size(cast_type, dst_size);
-                insn.src_size = src_size;
-                insn.src_typ = Some(src_type);
+                insn.set_src_size(src_size);
+                insn.set_src_typ(Some(src_type));
                 self.emit(insn);
                 result
             } else {
@@ -6735,8 +6735,8 @@ impl<'a> Linearizer<'a> {
         let result = self.alloc_pseudo();
         let int = self.types.int_id;
         let mut insn = Instruction::unop(op, result, val, int, self.types.value_bits(int));
-        insn.src_typ = Some(operand);
-        insn.src_size = self.types.value_bits(operand);
+        insn.set_src_typ(Some(operand));
+        insn.set_src_size(self.types.value_bits(operand));
         self.emit(insn);
         result
     }
@@ -7132,8 +7132,8 @@ impl<'a> Linearizer<'a> {
                 let env_val = self.linearize_expr(env);
                 let result = self.alloc_pseudo();
                 let mut insn = Instruction::new(Opcode::Longjmp).with_src(env_val);
-                insn.target = Some(result);
-                insn.typ = Some(self.types.void_id);
+                insn.set_target(Some(result));
+                insn.set_typ(Some(self.types.void_id));
                 self.emit_no_return(insn);
                 result
             }

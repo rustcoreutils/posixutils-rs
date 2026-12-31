@@ -394,7 +394,7 @@ impl Largest<'_> {
                 if !self.open.insert(p) {
                     return Some(None);
                 }
-                let arms: Vec<PseudoId> = d.phi_list.iter().map(|&(_, v)| v).collect();
+                let arms: Vec<PseudoId> = d.phi_list().iter().map(|&(_, v)| v).collect();
                 let joined = self.join(&arms, bits, signed);
                 self.open.remove(&p);
                 joined
@@ -418,14 +418,14 @@ impl Largest<'_> {
 pub(super) fn materialize(b: &mut Builder, ctx: &FoldCtx, call: &Instruction, row: &Fortified) {
     match row.plain {
         Plain::Block(op) => {
-            let target = call.target.unwrap_or_else(|| b.func.alloc_pseudo());
+            let target = call.target().unwrap_or_else(|| b.func.alloc_pseudo());
             block(b, ctx, call, op, target);
         }
         // The copy answers its destination, and the call the end.
         Plain::CopyToEnd => {
             let copied = b.func.alloc_pseudo();
             block(b, ctx, call, BlockOp::Copy, copied);
-            if let (Some(target), Some(typ)) = (call.target, call.typ) {
+            if let (Some(target), Some(typ)) = (call.target(), call.typ()) {
                 let end = b.binop(Opcode::Add, call.src[0], call.src[2], typ);
                 b.copy_into(target, end, typ);
             }
@@ -458,7 +458,7 @@ fn unchecked_call(
     let dropped: Vec<usize> = [Some(row.size), flag].into_iter().flatten().collect();
     let keep = |i: &usize| !dropped.contains(i);
     let mut insn = call.clone();
-    insn.src = keep_args(&call.src, keep);
+    insn.src = crate::ir::SmallOps::from(keep_args(&call.src, keep));
     let extra = insn.extra_mut();
     extra.arg_types = keep_args(&call.extra().arg_types, keep);
     if let Some(abi) = extra.abi_info.as_mut() {
@@ -539,8 +539,8 @@ mod tests {
                     let wide = fx.fresh();
                     let mut sext =
                         Instruction::unop(Opcode::Sext, wide, narrow, ulong, Bits::new(64));
-                    sext.src_size = Bits::new(32);
-                    sext.src_typ = Some(int);
+                    sext.set_src_size(Bits::new(32));
+                    sext.set_src_typ(Some(int));
                     fx.push(sext);
                     (wide, ulong)
                 }

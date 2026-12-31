@@ -83,7 +83,7 @@ impl X86_64Mapper {
         match insn.op {
             // Arithmetic: promote-operate-truncate
             Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
-                let typ = insn.typ?;
+                let typ = insn.typ()?;
                 if types.kind(typ) == TypeKind::Float16 {
                     Some(MappedInsn::Replace(expand_float16_arith(
                         insn, ctx.func, types, ctx.target,
@@ -94,7 +94,7 @@ impl X86_64Mapper {
             }
             // Negation: promote-negate-truncate
             Opcode::FNeg => {
-                let typ = insn.typ?;
+                let typ = insn.typ()?;
                 if types.kind(typ) == TypeKind::Float16 {
                     Some(MappedInsn::Replace(expand_float16_neg(
                         insn, ctx.func, types, ctx.target,
@@ -112,8 +112,8 @@ impl X86_64Mapper {
             }
             // Float16↔float/double/longdouble conversions
             Opcode::FCvtF => {
-                let src_typ = insn.src_typ?;
-                let dst_typ = insn.typ?;
+                let src_typ = insn.src_typ()?;
+                let dst_typ = insn.typ()?;
                 let src_fmt = types.fp_format(src_typ)?;
                 let dst_fmt = types.fp_format(dst_typ)?;
                 if src_fmt == crate::float::FpFormat::Binary16
@@ -131,7 +131,7 @@ impl X86_64Mapper {
             }
             // Float16 <-> integer, converted through `float`.
             Opcode::FCvtS | Opcode::FCvtU => {
-                if types.kind(insn.src_typ?) != TypeKind::Float16 {
+                if types.kind(insn.src_typ()?) != TypeKind::Float16 {
                     return None;
                 }
                 Some(MappedInsn::Replace(expand_float16_int_convert(
@@ -139,7 +139,7 @@ impl X86_64Mapper {
                 )))
             }
             Opcode::SCvtF | Opcode::UCvtF => {
-                if types.kind(insn.typ?) != TypeKind::Float16 {
+                if types.kind(insn.typ()?) != TypeKind::Float16 {
                     return None;
                 }
                 Some(MappedInsn::Replace(expand_float16_int_convert(
@@ -618,7 +618,7 @@ mod tests {
             (types.int_id, Bits::new(16)),
             (types.int_id, Bits::new(32)),
         );
-        cmp.src_typ = Some(h);
+        cmp.set_src_typ(Some(h));
         let widen = make_convert_insn(
             Opcode::FCvtF,
             types.float_id,

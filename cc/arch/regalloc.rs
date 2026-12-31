@@ -144,7 +144,7 @@ pub fn frame_reach(func: &Function, types: &TypeTable) -> u64 {
             call_args = call_args.max(args);
         }
         if insn.op.addresses_memory() {
-            access = access.max(insn.offset.unsigned_abs());
+            access = access.max(insn.offset().unsigned_abs());
         }
     }
     // The widest slot a pseudo is spilled to, with its alignment.
@@ -325,7 +325,7 @@ pub fn setval_sizes(func: &Function) -> HashMap<PseudoId, Bits> {
     let mut sizes = HashMap::new();
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
         if insn.op == Opcode::SetVal {
-            if let Some(target) = insn.target {
+            if let Some(target) = insn.target() {
                 sizes.entry(target).or_insert(insn.size);
             }
         }
@@ -389,7 +389,7 @@ pub fn returns_twice_constraint<R: Copy>(
     insn: &Instruction,
     regs: &[R],
 ) -> (Vec<R>, Vec<PseudoId>) {
-    (regs.to_vec(), insn.target.into_iter().collect())
+    (regs.to_vec(), insn.target().into_iter().collect())
 }
 
 /// What one instruction must preserve, reads and defines: the answer to
@@ -1542,15 +1542,15 @@ pub fn int128_operands(insn: &Instruction, types: &TypeTable) -> Vec<PseudoId> {
             .zip(arg_types)
             .filter(|&(_, &t)| is_int128(t))
             .map(|(&p, _)| p);
-        let ret = insn.target.filter(|_| insn.typ.is_some_and(is_int128));
+        let ret = insn.target().filter(|_| insn.typ().is_some_and(is_int128));
         return ret.into_iter().chain(args).collect();
     }
-    if !insn.typ.is_some_and(is_int128) {
+    if !insn.typ().is_some_and(is_int128) {
         return Vec::new();
     }
     // `Lo64`/`Hi64` never get here: their type is the `long` half they
     // produce. The 128-bit value they split is marked where it was made.
-    let target = insn.target.into_iter();
+    let target = insn.target().into_iter();
     match insn.op {
         // A 128-bit value assembled from 64-bit halves.
         Opcode::Pair64 => target.collect(),
@@ -1614,7 +1614,7 @@ where
             );
 
             if is_fp_producing_op {
-                if let Some(target) = insn.target {
+                if let Some(target) = insn.target() {
                     fp_pseudos.insert(target);
                 }
             }
@@ -1622,9 +1622,9 @@ where
             // The result type decides the rest. A comparison's is an
             // integer whatever it compared, so its 0 or 1 lands in a general
             // register, where its emitter writes it.
-            if let Some(typ) = insn.typ {
+            if let Some(typ) = insn.typ() {
                 if is_float_type(typ) {
-                    if let Some(target) = insn.target {
+                    if let Some(target) = insn.target() {
                         fp_pseudos.insert(target);
                     }
                 }
@@ -1651,7 +1651,7 @@ pub fn alloca_results(func: &Function) -> Vec<PseudoId> {
         .iter()
         .flat_map(|b| &b.insns)
         .filter(|insn| insn.op == Opcode::Alloca)
-        .filter_map(|insn| insn.target)
+        .filter_map(|insn| insn.target())
         .collect()
 }
 
@@ -1907,7 +1907,7 @@ impl DefsUses {
     /// instruction defines (`is_def = true`) and reads (`is_def = false`).
     #[inline]
     pub(crate) fn visit(insn: &Instruction, mut on_op: impl FnMut(PseudoId, bool)) {
-        if let Some(t) = insn.target {
+        if let Some(t) = insn.target() {
             on_op(t, true);
         }
         for &s in &insn.src {
@@ -2283,7 +2283,7 @@ pub fn collect_gp_coalesce_hints(func: &Function) -> HashMap<PseudoId, Vec<Pseud
     };
     for block in &func.blocks {
         for insn in &block.insns {
-            if let (Some(target), Some(&src0)) = (insn.target, insn.src.first()) {
+            if let (Some(target), Some(&src0)) = (insn.target(), insn.src.first()) {
                 if gp_def_may_share_src(insn, src0) {
                     add(target, src0);
                 }
@@ -3080,13 +3080,13 @@ mod tests {
             types.int_id,
             Bits::new(32),
         ));
-        twice.target = Some(PseudoId(4));
+        twice.set_target(Some(PseudoId(4)));
         entry.add_insn(twice.with_type_and_size(types.int_id, Bits::new(32)));
         entry.add_insn(Instruction::cbr(PseudoId(4), b1, b2));
-        entry.children = vec![b1, b2];
+        entry.children = (vec![b1, b2]).into();
         let mut resumed = BasicBlock::new(b1);
         resumed.add_insn(Instruction::ret(Some(PseudoId(3))));
-        resumed.parents = vec![b0];
+        resumed.parents = (vec![b0]).into();
         let mut direct = BasicBlock::new(b2);
         direct.add_insn(Instruction::load(
             PseudoId(5),
@@ -3096,7 +3096,7 @@ mod tests {
             Bits::new(32),
         ));
         direct.add_insn(Instruction::ret(Some(PseudoId(5))));
-        direct.parents = vec![b0];
+        direct.parents = (vec![b0]).into();
         for b in [entry, resumed, direct] {
             f.add_block(b);
         }
@@ -3157,7 +3157,7 @@ mod tests {
         let mut entry = BasicBlock::new(b0);
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::br(b2));
-        entry.children = vec![b2];
+        entry.children = (vec![b2]).into();
         let mut first = BasicBlock::new(b1);
         first.add_insn(Instruction::unop(
             Opcode::Copy,
@@ -3167,7 +3167,7 @@ mod tests {
             Bits::new(32),
         ));
         first.add_insn(Instruction::ret(Some(PseudoId(5))));
-        first.parents = vec![b2];
+        first.parents = (vec![b2]).into();
         let mut set = BasicBlock::new(b2);
         set.add_insn(Instruction::load(
             PseudoId(3),
@@ -3177,14 +3177,14 @@ mod tests {
             Bits::new(32),
         ));
         let mut setjmp = Instruction::new(Opcode::Setjmp);
-        setjmp.target = Some(PseudoId(4));
+        setjmp.set_target(Some(PseudoId(4)));
         set.add_insn(setjmp.with_type_and_size(types.int_id, Bits::new(32)));
         set.add_insn(Instruction::cbr(PseudoId(4), b3, b1));
-        set.parents = vec![b0];
-        set.children = vec![b3, b1];
+        set.parents = (vec![b0]).into();
+        set.children = (vec![b3, b1]).into();
         let mut second = BasicBlock::new(b3);
         second.add_insn(Instruction::ret(Some(PseudoId(3))));
-        second.parents = vec![b2];
+        second.parents = (vec![b2]).into();
         for b in [entry, first, set, second] {
             f.add_block(b);
         }
@@ -3539,19 +3539,19 @@ mod tests {
         let mut entry = BasicBlock::new(b0);
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::cbr(PseudoId(0), b1, b2));
-        entry.children = vec![b1, b2];
+        entry.children = (vec![b1, b2]).into();
         let mut def = BasicBlock::new(b1);
         def.add_insn(add(3));
         def.add_insn(Instruction::br(b3));
-        def.parents = vec![b0];
-        def.children = vec![b3];
+        def.parents = (vec![b0]).into();
+        def.children = (vec![b3]).into();
         let mut other = BasicBlock::new(b2);
         other.add_insn(add(4));
         other.add_insn(Instruction::ret(Some(PseudoId(4))));
-        other.parents = vec![b0];
+        other.parents = (vec![b0]).into();
         let mut uses = BasicBlock::new(b3);
         uses.add_insn(Instruction::ret(Some(PseudoId(3))));
-        uses.parents = vec![b1];
+        uses.parents = (vec![b1]).into();
         for b in [entry, def, other, uses] {
             f.add_block(b);
         }
@@ -3613,12 +3613,12 @@ mod tests {
         let mut entry = BasicBlock::new(b0);
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::cbr(PseudoId(0), b1, b2));
-        entry.children = vec![b1, b2];
+        entry.children = (vec![b1, b2]).into();
         let mut def = BasicBlock::new(b1);
         def.add_insn(add(3, 0));
         def.add_insn(Instruction::br(b3));
-        def.parents = vec![b0];
-        def.children = vec![b3];
+        def.parents = (vec![b0]).into();
+        def.children = (vec![b3]).into();
         let mut call = BasicBlock::new(b2);
         call.add_insn(Instruction::call(
             Some(PseudoId(4)),
@@ -3630,10 +3630,10 @@ mod tests {
         ));
         call.add_insn(add(5, 4));
         call.add_insn(Instruction::ret(Some(PseudoId(5))));
-        call.parents = vec![b0];
+        call.parents = (vec![b0]).into();
         let mut uses = BasicBlock::new(b3);
         uses.add_insn(Instruction::ret(Some(PseudoId(3))));
-        uses.parents = vec![b1];
+        uses.parents = (vec![b1]).into();
         for b in [entry, def, call, uses] {
             f.add_block(b);
         }

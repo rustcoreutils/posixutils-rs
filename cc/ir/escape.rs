@@ -141,7 +141,7 @@ pub(crate) fn escapes(func: &Function, mentions: &Mentions, sym: PseudoId) -> bo
             // targeting one is a *write to the object*, not a definition.
             // A struct-returning call targets the receiving local
             // directly, which means its address was handed to the callee.
-            let defines_value = insn.target == Some(p)
+            let defines_value = insn.target() == Some(p)
                 && !insn.src.contains(&p)
                 && !matches!(
                     func.get_pseudo(p).map(|x| &x.kind),
@@ -179,12 +179,12 @@ fn holder_effect(insn: &Instruction, p: PseudoId) -> Effect {
     }
     match insn.op {
         // Another name for the same address.
-        Opcode::SymAddr | Opcode::Copy if insn.src.first() == Some(&p) => match insn.target {
+        Opcode::SymAddr | Opcode::Copy if insn.src.first() == Some(&p) => match insn.target() {
             Some(t) => Effect::Holds(t),
             None => Effect::Escapes,
         },
         // Pointer arithmetic still names the object.
-        Opcode::Add | Opcode::Sub if insn.src.contains(&p) => match insn.target {
+        Opcode::Add | Opcode::Sub if insn.src.contains(&p) => match insn.target() {
             Some(t) => Effect::Holds(t),
             None => Effect::Escapes,
         },
@@ -223,11 +223,11 @@ fn dereferenced(insn: &Instruction, p: PseudoId) -> Option<Effect> {
             used = true;
         }
     }
-    if !used || insn.target == Some(p) {
+    if !used || insn.target() == Some(p) {
         return None;
     }
     let returns_dest = matches!(insn.op, Opcode::Memset | Opcode::Memcpy | Opcode::Memmove);
-    Some(match insn.target {
+    Some(match insn.target() {
         Some(t) if returns_dest && insn.src.first() == Some(&p) => Effect::Holds(t),
         _ => Effect::Access,
     })

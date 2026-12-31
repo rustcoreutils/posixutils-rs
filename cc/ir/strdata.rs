@@ -308,7 +308,7 @@ impl<'a> StrReader<'a> {
                 if !state.open.insert(p) {
                     return Some(Walk::Cycle);
                 }
-                let arms: Vec<PseudoId> = def.phi_list.iter().map(|&(_, v)| v).collect();
+                let arms: Vec<PseudoId> = def.phi_list().iter().map(|&(_, v)| v).collect();
                 let joined = self.join(&arms, state);
                 state.open.remove(&p);
                 joined
@@ -485,7 +485,7 @@ pub(crate) mod fixture {
             for &arm in arms {
                 let src = self.func().alloc_pseudo();
                 self.push(Instruction::phi_source(src, arm, ptr, Bits::new(64)));
-                phi.phi_list.push((BasicBlockId(0), src));
+                phi.phi_list_mut().push((BasicBlockId(0), src));
             }
             self.push(phi);
         }

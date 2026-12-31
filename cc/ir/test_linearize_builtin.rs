@@ -484,7 +484,7 @@ fn test_mempcpy_and_bcopy_are_memcpy_and_memmove() {
     assert!(module.verbatim_symbols.contains("my_memcpy"));
     // Both write `d` from `s`: each operand loaded from the same parameter.
     let origin = |p| {
-        let def = insns.iter().find(|i| i.target == Some(p)).unwrap();
+        let def = insns.iter().find(|i| i.target() == Some(p)).unwrap();
         (def.op, def.src.clone())
     };
     for k in 0..2 {
@@ -608,7 +608,7 @@ fn test_va_arg_of_complex_writes_a_local() {
             .filter(|i| i.op == Opcode::VaArg)
             .map(|i| {
                 matches!(
-                    f.get_pseudo(i.target.unwrap()).map(|p| &p.kind),
+                    f.get_pseudo(i.target().unwrap()).map(|p| &p.kind),
                     Some(crate::ir::PseudoKind::Sym(_))
                 )
             })
@@ -772,15 +772,15 @@ fn run_issignaling(module: &Module, image: [u8; 16]) -> i128 {
             Opcode::SymAddr => {
                 let sym = f.get_pseudo(insn.src[0]).map(|p| &p.kind);
                 if matches!(sym, Some(PseudoKind::Sym(n)) if n.starts_with("__snan")) {
-                    temp = insn.target;
+                    temp = insn.target();
                 }
             }
             Opcode::Load if Some(insn.src[0]) == temp => {
-                let at = insn.offset as usize;
+                let at = insn.offset() as usize;
                 let bytes = insn.size.bytes_exact() as usize;
                 let mut word = [0u8; 16];
                 word[..bytes].copy_from_slice(&image[at..at + bytes]);
-                vals.insert(insn.target.unwrap(), u128::from_le_bytes(word) as i128);
+                vals.insert(insn.target().unwrap(), u128::from_le_bytes(word) as i128);
             }
             Opcode::Ret => return value(&vals, insn.src[0]).expect("a computed result"),
             op if crate::ir::constfold::is_int_foldable(op) || op == Opcode::Copy => {
@@ -793,7 +793,7 @@ fn run_issignaling(module: &Module, image: [u8; 16]) -> i128 {
                 } else {
                     crate::ir::constfold::eval_int(insn, &ops).expect("folds")
                 };
-                vals.insert(insn.target.unwrap(), v);
+                vals.insert(insn.target().unwrap(), v);
             }
             _ => {}
         }
@@ -985,11 +985,11 @@ fn test_stack_save_and_restore_are_their_opcodes() {
         let mut mark = restore.src[0];
         while let Some(copy) = insns
             .iter()
-            .find(|i| i.op == Opcode::Copy && i.target == Some(mark))
+            .find(|i| i.op == Opcode::Copy && i.target() == Some(mark))
         {
             mark = copy.src[0];
         }
-        assert_eq!(Some(mark), save.target, "{arch:?}");
+        assert_eq!(Some(mark), save.target(), "{arch:?}");
     }
 }
 
@@ -1148,7 +1148,7 @@ fn test_constant_p_of_a_vector_asks_each_lane() {
         for cp in asked {
             let load = insns
                 .iter()
-                .find(|i| i.target == Some(cp.src[0]))
+                .find(|i| i.target() == Some(cp.src[0]))
                 .expect("the operand is defined");
             assert_eq!((load.op, load.size.get()), (Opcode::Load, width), "{body}");
         }

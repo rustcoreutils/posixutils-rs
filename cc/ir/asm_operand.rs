@@ -86,7 +86,7 @@ impl AddrWalk<'_> {
         match insn.op {
             Opcode::Sext | Opcode::Zext => {
                 let v = self.constant(*insn.src.first()?)?;
-                let bits = insn.src_size.get();
+                let bits = insn.src_size().get();
                 Some(if bits == 0 || bits >= 64 {
                     v
                 } else if insn.op == Opcode::Sext {
@@ -186,7 +186,7 @@ fn immediate_rewrites(
         .blocks
         .iter()
         .flat_map(|bb| &bb.insns)
-        .filter_map(|insn| insn.target.map(|t| (t, insn)))
+        .filter_map(|insn| insn.target().map(|t| (t, insn)))
         .collect();
     let walk = AddrWalk { func, defs: &defs };
     let global = |sym: PseudoId, _: &Instruction| {
@@ -409,7 +409,7 @@ impl ValueWalk<'_> {
             && pure
             && x.op == y.op
             && x.size == y.size
-            && x.src_size == y.src_size
+            && x.src_size() == y.src_size()
             && x.src.len() == y.src.len()
             && x.src
                 .iter()
@@ -504,7 +504,7 @@ fn pinned_conflicts(
         .blocks
         .iter()
         .flat_map(|bb| &bb.insns)
-        .filter_map(|insn| insn.target.map(|t| (t, insn)))
+        .filter_map(|insn| insn.target().map(|t| (t, insn)))
         .collect();
     let values = ValueWalk { func, defs: &defs };
     let shareable = |a: PinnedValue, b: PinnedValue| match (a, b) {

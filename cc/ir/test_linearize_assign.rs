@@ -465,7 +465,7 @@ fn test_atomic_aggregate_assign_uses_atomic_store() {
         Bits::new(32),
         "the access must be the aggregate's own width, not widened"
     );
-    let typ = store.typ.expect("AtomicStore carries no type");
+    let typ = store.typ().expect("AtomicStore carries no type");
     assert!(
         ctx.types.is_integer(typ),
         "the aggregate travels through an integer surrogate; got {:?}",

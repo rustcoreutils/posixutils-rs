@@ -182,7 +182,7 @@ fn analyze_variables(
             // is stored as two halves at offsets 0 and 8 and read back by a
             // single 128-bit load at offset 0; forwarding the last store into
             // that load hands over the imaginary half alone.
-            if insn.offset != 0 || insn.size != info.size {
+            if insn.offset() != 0 || insn.size != info.size {
                 *slot = None;
                 continue;
             }
@@ -314,7 +314,7 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
             let (p_idx, var_idx) = converter.block_phis[&bb_id][phi_cursor];
             if p_idx == insn_idx {
                 phi_cursor += 1;
-                if let Some(target) = converter.func.blocks[bb_idx].insns[insn_idx].target {
+                if let Some(target) = converter.func.blocks[bb_idx].insns[insn_idx].target() {
                     def_stack.push(var_idx, target);
                 }
                 continue;
@@ -325,7 +325,7 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
         match op {
             Opcode::Store => {
                 let insn = &converter.func.blocks[bb_idx].insns[insn_idx];
-                if insn.src.len() >= 2 && insn.offset == 0 && !insn.is_volatile_access() {
+                if insn.src.len() >= 2 && insn.offset() == 0 && !insn.is_volatile_access() {
                     let addr = insn.src[0];
                     if let Some(&var_idx) = converter.addr_to_var.get(&addr) {
                         if insn.size == converter.vars[var_idx].size {
@@ -340,9 +340,9 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
                 let maybe_var = {
                     let insn = &converter.func.blocks[bb_idx].insns[insn_idx];
                     if !insn.src.is_empty()
-                        && insn.offset == 0
+                        && insn.offset() == 0
                         && !insn.is_volatile_access()
-                        && insn.target.is_some()
+                        && insn.target().is_some()
                     {
                         converter
                             .addr_to_var
@@ -359,7 +359,8 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
                         .unwrap_or_else(|| converter.undef_pseudo());
                     let load_insn = &mut converter.func.blocks[bb_idx].insns[insn_idx];
                     load_insn.op = Opcode::Copy;
-                    load_insn.src = vec![val];
+                    load_insn.src = super::SmallOps::from([val]);
+                    load_insn.clear_payload();
                 }
             }
             _ => {}
@@ -381,7 +382,7 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
             let Some(phi_target) = converter.func.blocks[succ_idx]
                 .insns
                 .get(phi_idx)
-                .and_then(|i| i.target)
+                .and_then(|i| i.target())
             else {
                 continue;
             };
@@ -395,10 +396,10 @@ fn rename_one_block(converter: &mut SsaConverter, bb_id: BasicBlockId, def_stack
                 converter.vars[var_idx].typ,
                 converter.vars[var_idx].size,
             );
-            phisrc.phi_list = vec![(succ_id, phi_target)];
+            *phisrc.phi_list_mut() = vec![(succ_id, phi_target)];
             converter.func.blocks[bb_idx].insert_before_terminator(phisrc);
             converter.func.blocks[succ_idx].insns[phi_idx]
-                .phi_list
+                .phi_list_mut()
                 .push((bb_id, phisrc_pseudo));
         }
     }
@@ -478,7 +479,7 @@ fn fill_unreachable_phi_operands(converter: &mut SsaConverter, visited: &HashSet
                 let Some(phi_target) = converter.func.blocks[bb_idx]
                     .insns
                     .get(phi_idx)
-                    .and_then(|i| i.target)
+                    .and_then(|i| i.target())
                 else {
                     continue;
                 };
@@ -490,10 +491,10 @@ fn fill_unreachable_phi_operands(converter: &mut SsaConverter, visited: &HashSet
                     converter.vars[var_idx].typ,
                     converter.vars[var_idx].size,
                 );
-                phisrc.phi_list = vec![(bb_id, phi_target)];
+                *phisrc.phi_list_mut() = vec![(bb_id, phi_target)];
                 converter.func.blocks[pred_idx].insert_before_terminator(phisrc);
                 converter.func.blocks[bb_idx].insns[phi_idx]
-                    .phi_list
+                    .phi_list_mut()
                     .push((pred_id, phisrc_pseudo));
             }
         }
@@ -589,7 +590,7 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
     }
     for bb in &func.blocks {
         for insn in &bb.insns {
-            let Some(target) = insn.target else {
+            let Some(target) = insn.target() else {
                 continue;
             };
             if matches!(
@@ -621,7 +622,7 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
             // A pure address-forwarding instruction (`SymAddr`, `Copy`,
             // `Add/Sub` by 0) whose target stays an alias of the same local
             // does not escape that local.
-            let forwarding_sym = insn.target.and_then(|t| {
+            let forwarding_sym = insn.target().and_then(|t| {
                 matches!(
                     insn.op,
                     Opcode::SymAddr | Opcode::Copy | Opcode::Add | Opcode::Sub
@@ -658,11 +659,11 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
             // Must be a non-observable whole-variable access in the same
             // register file (no float/int type-punning).
             let same_class = insn
-                .typ
+                .typ()
                 .is_some_and(|t| types.is_float(t) == types.is_float(info.typ));
             if insn.is_volatile_access()
                 || insn.access().observable()
-                || insn.offset != 0
+                || insn.offset() != 0
                 || insn.size != info.size
                 || !same_class
                 || insn.src[1..].contains(&addr)
@@ -889,7 +890,7 @@ mod tests {
 
         // Entry block: x = 1; if (cond) goto then else goto else
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1), BasicBlockId(2)];
+        entry.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         // Store x = 1
         entry.add_insn(Instruction::store(val1, x_sym, 0, int_id, Bits::new(32)));
@@ -898,20 +899,20 @@ mod tests {
 
         // Then block: x = 2
         let mut then_bb = BasicBlock::new(BasicBlockId(1));
-        then_bb.parents = vec![BasicBlockId(0)];
-        then_bb.children = vec![BasicBlockId(3)];
+        then_bb.parents = (vec![BasicBlockId(0)]).into();
+        then_bb.children = (vec![BasicBlockId(3)]).into();
         then_bb.add_insn(Instruction::store(val2, x_sym, 0, int_id, Bits::new(32)));
         then_bb.add_insn(Instruction::br(BasicBlockId(3)));
 
         // Else block: (no assignment)
         let mut else_bb = BasicBlock::new(BasicBlockId(2));
-        else_bb.parents = vec![BasicBlockId(0)];
-        else_bb.children = vec![BasicBlockId(3)];
+        else_bb.parents = (vec![BasicBlockId(0)]).into();
+        else_bb.children = (vec![BasicBlockId(3)]).into();
         else_bb.add_insn(Instruction::br(BasicBlockId(3)));
 
         // Merge block: return x
         let mut merge = BasicBlock::new(BasicBlockId(3));
-        merge.parents = vec![BasicBlockId(1), BasicBlockId(2)];
+        merge.parents = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         let result = PseudoId(4);
         func.add_pseudo(Pseudo::reg(result, 0));
         // Load x
@@ -1054,7 +1055,7 @@ mod tests {
 
         // entry(0): x = 0; opcode = 0; goto dispatch
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::store(val0, x_sym, 0, int_id, Bits::new(32)));
         entry.add_insn(Instruction::store(
@@ -1068,8 +1069,8 @@ mod tests {
 
         // dispatch(1): load opcode; switch(opcode) { 0->handler0, 1->handler1, default->done }
         let mut dispatch = BasicBlock::new(BasicBlockId(1));
-        dispatch.parents = vec![BasicBlockId(0), BasicBlockId(2)]; // entry + handler0 back-edge
-        dispatch.children = vec![BasicBlockId(2), BasicBlockId(3), BasicBlockId(4)];
+        dispatch.parents = (vec![BasicBlockId(0), BasicBlockId(2)]).into(); // entry + handler0 back-edge
+        dispatch.children = (vec![BasicBlockId(2), BasicBlockId(3), BasicBlockId(4)]).into();
         dispatch.add_insn(Instruction::load(
             load_result,
             opcode_sym,
@@ -1089,8 +1090,8 @@ mod tests {
 
         // handler0(2): x = 10; opcode = 1; goto dispatch (back-edge)
         let mut handler0 = BasicBlock::new(BasicBlockId(2));
-        handler0.parents = vec![BasicBlockId(1)];
-        handler0.children = vec![BasicBlockId(1)]; // back-edge to dispatch
+        handler0.parents = (vec![BasicBlockId(1)]).into();
+        handler0.children = (vec![BasicBlockId(1)]).into(); // back-edge to dispatch
         handler0.add_insn(Instruction::store(val10, x_sym, 0, int_id, Bits::new(32)));
         handler0.add_insn(Instruction::store(
             val1,
@@ -1103,14 +1104,14 @@ mod tests {
 
         // handler1(3): x = 20; goto done
         let mut handler1 = BasicBlock::new(BasicBlockId(3));
-        handler1.parents = vec![BasicBlockId(1)];
-        handler1.children = vec![BasicBlockId(4)];
+        handler1.parents = (vec![BasicBlockId(1)]).into();
+        handler1.children = (vec![BasicBlockId(4)]).into();
         handler1.add_insn(Instruction::store(val20, x_sym, 0, int_id, Bits::new(32)));
         handler1.add_insn(Instruction::br(BasicBlockId(4)));
 
         // done(4): return x
         let mut done = BasicBlock::new(BasicBlockId(4));
-        done.parents = vec![BasicBlockId(1), BasicBlockId(3)];
+        done.parents = (vec![BasicBlockId(1), BasicBlockId(3)]).into();
         done.add_insn(Instruction::load(
             load_x_done,
             x_sym,
@@ -1160,13 +1161,13 @@ mod tests {
         let phi_insn = phi_of(&func, &phis, BasicBlockId(1), "x").unwrap();
         assert_eq!(phi_insn.op, Opcode::Phi);
         assert_eq!(
-            phi_insn.phi_list.len(),
+            phi_insn.phi_list().len(),
             2,
             "dispatch phi for 'x' should have 2 operands (from entry and handler0)"
         );
 
         // Check predecessor block IDs in the phi_list
-        let phi_preds: Vec<BasicBlockId> = phi_insn.phi_list.iter().map(|(bb, _)| *bb).collect();
+        let phi_preds: Vec<BasicBlockId> = phi_insn.phi_list().iter().map(|(bb, _)| *bb).collect();
         assert!(
             phi_preds.contains(&BasicBlockId(0)),
             "dispatch phi should have entry(0) as predecessor"
@@ -1243,7 +1244,7 @@ mod tests {
 
         let phi_target = phi_of(&func, &phis, BasicBlockId(3), "x")
             .unwrap()
-            .target
+            .target()
             .unwrap();
 
         // Find PhiSource instructions in predecessor blocks
@@ -1271,13 +1272,13 @@ mod tests {
 
         let phi_insn =
             phi_of(&func, &phis, BasicBlockId(1), "x").expect("dispatch has a phi for x");
-        for (pred_bb, phisrc_pseudo) in &phi_insn.phi_list {
+        for (pred_bb, phisrc_pseudo) in phi_insn.phi_list() {
             // Find the PhiSource instruction in the predecessor block
             let pred = func.get_block(*pred_bb).unwrap();
             let phisrc = pred
                 .insns
                 .iter()
-                .find(|i| i.op == Opcode::PhiSource && i.target == Some(*phisrc_pseudo));
+                .find(|i| i.op == Opcode::PhiSource && i.target() == Some(*phisrc_pseudo));
             assert!(
                 phisrc.is_some(),
                 "PhiSource for pseudo {:?} not found in predecessor block {:?}",
@@ -1490,8 +1491,8 @@ mod tests {
         entry.add_insn(Instruction::store(val1, x_sym, 0, int_id, Bits::new(32)));
         // A call taking the symbol directly as an argument.
         let mut call = Instruction::new(Opcode::Call);
-        call.target = Some(ret);
-        call.src = vec![x_sym];
+        call.set_target(Some(ret));
+        call.src = (vec![x_sym]).into();
         call.extra_mut().func_name = Some("g".to_string());
         entry.add_insn(call);
         entry.add_insn(Instruction::ret(Some(ret)));
@@ -1534,8 +1535,8 @@ mod tests {
         entry.add_insn(Instruction::store(c, b, 0, ptr_id, Bits::new(64)));
         entry.add_insn(Instruction::store(one, b, 0, ptr_id, Bits::new(64)));
         let mut call = Instruction::new(Opcode::Call);
-        call.target = Some(ret);
-        call.src = vec![a];
+        call.set_target(Some(ret));
+        call.src = (vec![a]).into();
         call.extra_mut().func_name = Some("g".to_string());
         entry.add_insn(call);
         entry.add_insn(Instruction::ret(Some(ret)));
@@ -1634,25 +1635,25 @@ mod tests {
 
         // entry -> header -> body -> header, header -> exit
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::br(BasicBlockId(1)));
 
         let mut header = BasicBlock::new(BasicBlockId(1));
-        header.parents = vec![BasicBlockId(0), BasicBlockId(2)];
-        header.children = vec![BasicBlockId(2), BasicBlockId(3)];
+        header.parents = (vec![BasicBlockId(0), BasicBlockId(2)]).into();
+        header.children = (vec![BasicBlockId(2), BasicBlockId(3)]).into();
         header.add_insn(Instruction::cbr(cond, BasicBlockId(2), BasicBlockId(3)));
 
         // Body reads t before writing it: the previous iteration's value.
         let mut body = BasicBlock::new(BasicBlockId(2));
-        body.parents = vec![BasicBlockId(1)];
-        body.children = vec![BasicBlockId(1)];
+        body.parents = (vec![BasicBlockId(1)]).into();
+        body.children = (vec![BasicBlockId(1)]).into();
         body.add_insn(Instruction::load(loaded, t_sym, 0, int_id, Bits::new(32)));
         body.add_insn(Instruction::store(stored, t_sym, 0, int_id, Bits::new(32)));
         body.add_insn(Instruction::br(BasicBlockId(1)));
 
         let mut exit = BasicBlock::new(BasicBlockId(3));
-        exit.parents = vec![BasicBlockId(1)];
+        exit.parents = (vec![BasicBlockId(1)]).into();
         exit.add_insn(Instruction::ret(Some(cond)));
 
         func.entry = BasicBlockId(0);
@@ -1673,7 +1674,7 @@ mod tests {
             .insns
             .iter()
             .find(|i| i.op == Opcode::Phi)
-            .and_then(|i| i.target)
+            .and_then(|i| i.target())
             .unwrap();
         let body = func.get_block(BasicBlockId(2)).unwrap();
         let copy = body.insns.iter().find(|i| i.op == Opcode::Copy).unwrap();

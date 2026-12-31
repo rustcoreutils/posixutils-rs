@@ -31,49 +31,49 @@ fn counted(f: &Function, h: usize) -> Option<Counted> {
     }
     let phi = phis
         .iter()
-        .find(|p| p.target.as_ref() == test.src.first())?;
+        .find(|p| p.target().as_ref() == test.src.first())?;
     if (phi.op, test.op, branch.op) != (Opcode::Phi, Opcode::SetB, Opcode::Cbr)
         || phi.size.get() != 32
         || test.operand_width() != phi.size
-        || branch.src.first() != test.target.as_ref()
+        || branch.src.first() != test.target().as_ref()
     {
         return None;
     }
-    let iv = phi.target?;
+    let iv = phi.target()?;
     let limit = test.src[1];
     if test.src[0] != iv || !matches!(f.get_pseudo(limit)?.kind, PseudoKind::Arg(_)) {
         return None;
     }
-    let body = f.block_index(branch.bb_true?)?;
+    let body = f.block_index(branch.bb_true()?)?;
     let b = &f.blocks[body];
-    let exit = branch.bb_false?;
+    let exit = branch.bb_false()?;
     if b.addr_taken
         || head.addr_taken
-        || b.parents != [head.id]
-        || b.children != [head.id]
+        || b.parents.as_slice() != [head.id]
+        || b.children.as_slice() != [head.id]
         || b.insns.last()?.op != Opcode::Br
         || head.parents.len() != 2
-        || f.get_block(exit)?.parents != [head.id]
+        || f.get_block(exit)?.parents.as_slice() != [head.id]
         || f.get_block(exit)?.insns.iter().any(|i| i.op == Opcode::Phi)
     {
         return None;
     }
     let mut start = None;
-    if phi.phi_list.len() != 2 {
+    if phi.phi_list().len() != 2 {
         return None;
     }
-    for &(pred, src) in &phi.phi_list {
+    for &(pred, src) in phi.phi_list() {
         let k = f.block_index(pred)?;
         let (j, i) = f.blocks[k]
             .insns
             .iter()
             .enumerate()
-            .find(|(_, d)| d.target == Some(src))?;
+            .find(|(_, d)| d.target() == Some(src))?;
         if i.op != Opcode::PhiSource {
             return None;
         }
         if pred == b.id {
-            let add = b.insns.iter().find(|d| d.target == Some(i.src[0]))?;
+            let add = b.insns.iter().find(|d| d.target() == Some(i.src[0]))?;
             if add.op != Opcode::Add
                 || add.size != phi.size
                 || add.src[0] != iv
@@ -101,7 +101,12 @@ fn counted(f: &Function, h: usize) -> Option<Counted> {
 
 // A pointer argument indexed by the unsigned induction variable.
 fn array(f: &Function, l: &Counted, addr: PseudoId, shift: u32) -> Option<PseudoId> {
-    let def = |id| f.blocks[l.body].insns.iter().find(|d| d.target == Some(id));
+    let def = |id| {
+        f.blocks[l.body]
+            .insns
+            .iter()
+            .find(|d| d.target() == Some(id))
+    };
     let add = def(addr)?;
     if add.op != Opcode::Add
         || add.size.get() != 64
@@ -121,7 +126,7 @@ fn array(f: &Function, l: &Counted, addr: PseudoId, shift: u32) -> Option<Pseudo
         index = sh.src[0];
     }
     let z = def(index)?;
-    (z.op == Opcode::Zext && z.src_size.get() == 32 && z.size.get() == 64 && z.src == [l.iv])
+    (z.op == Opcode::Zext && z.src_size().get() == 32 && z.size.get() == 64 && z.src == [l.iv])
         .then_some(add.src[0])
 }
 
@@ -132,7 +137,7 @@ fn no_live_out(f: &Function, l: &Counted) -> bool {
         .insns
         .iter()
         .chain(&f.blocks[l.header].insns)
-        .filter_map(|i| i.target)
+        .filter_map(|i| i.target())
         .collect();
     !f.blocks.iter().enumerate().any(|(k, b)| {
         k != l.header
@@ -154,10 +159,12 @@ fn carry(
     for (block, v) in [initial, next] {
         let id = f.alloc_pseudo();
         f.add_pseudo(super::Pseudo::phi(id, id.0));
-        let mut source = Instruction::phi_source(id, v, phi.typ.unwrap(), phi.size);
-        source.phi_list.push((f.blocks[h].id, phi.target.unwrap()));
+        let mut source = Instruction::phi_source(id, v, phi.typ().unwrap(), phi.size);
+        source
+            .phi_list_mut()
+            .push((f.blocks[h].id, phi.target().unwrap()));
         f.blocks[block].insert_before_terminator(source);
-        phi.phi_list.push((f.blocks[block].id, id));
+        phi.phi_list_mut().push((f.blocks[block].id, id));
     }
     f.blocks[h].insns.insert(0, phi);
 }
@@ -167,7 +174,7 @@ fn carry(
 fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let b = &f.blocks[l.body];
     let pre = &f.blocks[l.pre];
-    if pre.children != [f.blocks[l.header].id]
+    if pre.children.as_slice() != [f.blocks[l.header].id]
         || pre.insns.last()?.op != Opcode::Br
         || pre.has_mid_block_edge()
     {
@@ -177,8 +184,8 @@ fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let store = &b.insns[j];
     let p = store.src[0];
     if !matches!(store.size.get(), 32 | 64)
-        || !t.is_integer(store.typ?)
-        || store.offset != 0
+        || !t.is_integer(store.typ()?)
+        || store.offset() != 0
         || store.is_volatile_access()
         || !t
             .modifiers(f.arg_value_type(p, t)?)
@@ -189,9 +196,9 @@ fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let mut read = None;
     for (k, i) in b.insns.iter().enumerate() {
         match i.op {
-            Opcode::Load if !i.is_volatile_access() && i.offset == 0 => {
+            Opcode::Load if !i.is_volatile_access() && i.offset() == 0 => {
                 if i.src[0] == p {
-                    if k >= j || read.is_some() || i.typ != store.typ || i.size != store.size {
+                    if k >= j || read.is_some() || i.typ() != store.typ() || i.size != store.size {
                         return None;
                     }
                     read = Some(k);
@@ -218,14 +225,14 @@ fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     let r = read?;
     let mut load = b.insns[r].clone();
     let mut write = store.clone();
-    let (sum, updated) = (load.target?, write.src[1]);
-    let phi = Instruction::phi(sum, store.typ?, store.size);
+    let (sum, updated) = (load.target()?, write.src[1]);
+    let phi = Instruction::phi(sum, store.typ()?, store.size);
     let (from, head) = (pre.id, f.blocks[l.header].id);
     let start = pre.insns[l.start].clone();
     let zero = start.src[0];
     let test = f.create_reg_pseudo();
     let first = f.create_reg_pseudo();
-    load.target = Some(first);
+    load.set_target(Some(first));
     write.src[1] = sum;
     let init = f.fresh_block_id();
     let mut setup = super::BasicBlock::new(init);
@@ -248,7 +255,7 @@ fn promote(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
     ));
     pre.insns.push(Instruction::cbr(test, init, l.exit));
     f.blocks[l.header].rename_predecessor(from, init);
-    f.blocks[l.header].insns[2].bb_false = Some(end);
+    f.blocks[l.header].insns[2].set_bb_false(Some(end));
     f.remove_edge(from, head);
     f.remove_edge(head, l.exit);
     for (a, b) in [
@@ -276,11 +283,11 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
                 if load.is_none()
                     && store.is_none()
                     && !i.is_volatile_access()
-                    && i.offset == 0 =>
+                    && i.offset() == 0 =>
             {
                 load = Some(i)
             }
-            Opcode::Store if store.is_none() && !i.is_volatile_access() && i.offset == 0 => {
+            Opcode::Store if store.is_none() && !i.is_volatile_access() && i.offset() == 0 => {
                 store = Some(i)
             }
             Opcode::Add
@@ -307,14 +314,14 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
         return Some(());
     }
     let s = store?;
-    if !matches!(s.size.get(), 8 | 16 | 32 | 64) || !t.is_integer(s.typ?) {
+    if !matches!(s.size.get(), 8 | 16 | 32 | 64) || !t.is_integer(s.typ()?) {
         return None;
     }
     let shift = (s.size.get() / 8).ilog2();
     let dest = array(f, l, s.src[0], shift)?;
     let zero = f.blocks[l.pre].insns[l.start].src[0];
     let (op, second) = if let Some(read) = load {
-        if read.target != Some(s.src[1]) || read.size != s.size || !t.is_integer(read.typ?) {
+        if read.target() != Some(s.src[1]) || read.size != s.size || !t.is_integer(read.typ()?) {
             return None;
         }
         let source = array(f, l, read.src[0], shift)?;
@@ -346,8 +353,8 @@ fn bulk(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
         .with_src(l.limit)
         .with_target(n)
         .with_type_and_size(t.ulong_id, wide);
-    extend.src_size = Bits::new(32);
-    extend.src_typ = Some(t.uint_id);
+    extend.set_src_size(Bits::new(32));
+    extend.set_src_typ(Some(t.uint_id));
     let bytes = f.create_reg_pseudo();
     let scale = f.create_const_pseudo(1 << shift);
     let length = Instruction::binop(Opcode::Mul, bytes, n, scale, t.ulong_id, wide);
@@ -372,10 +379,10 @@ fn reduce_stride(f: &mut Function, t: &TypeTable, l: &Counted) -> Option<()> {
             && i.size.get() == 32
             && i.src[0] == l.iv
             && f.const_val(i.src[1]).is_some()
-            && i.typ.is_some_and(|ty| t.is_unsigned(ty))
+            && i.typ().is_some_and(|ty| t.is_unsigned(ty))
     })?;
     let mul = &b.insns[j];
-    let (product, k, ty, width) = (mul.target?, mul.src[1], mul.typ?, mul.size);
+    let (product, k, ty, width) = (mul.target()?, mul.src[1], mul.typ()?, mul.size);
     let initial = f.blocks[l.pre].insns[l.start].src[0];
     let next = f.create_reg_pseudo();
     f.blocks[l.body].insns[j].kill();
@@ -417,10 +424,10 @@ fn hoist(f: &mut Function, h: usize) -> Option<()> {
     };
     let b = f.block_index(body)?;
     let k = f.block_index(pre)?;
-    if f.blocks[b].parents != [head.id]
+    if f.blocks[b].parents.as_slice() != [head.id]
         || f.blocks[b].addr_taken
         || f.blocks[b].insns.last()?.op != Opcode::Br
-        || f.blocks[k].children != [head.id]
+        || f.blocks[k].children.as_slice() != [head.id]
         || f.blocks[k].insns.last()?.op != Opcode::Br
         || b == k
         || k == h
@@ -431,7 +438,7 @@ fn hoist(f: &mut Function, h: usize) -> Option<()> {
     let mut nonzero = std::collections::HashSet::new();
     let mut sites = Vec::new();
     for (j, i) in f.blocks[b].insns.iter().enumerate() {
-        let Some(id) = i.target else { continue };
+        let Some(id) = i.target() else { continue };
         if !matches!(i.size.get(), 32 | 64)
             || !i.src.iter().all(|p| {
                 ready.contains(p)

@@ -126,7 +126,9 @@ fn known_functions(
     let mut copies = Vec::new();
     let am = AddrMap::build(func);
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
-        let Some(target) = insn.target else { continue };
+        let Some(target) = insn.target() else {
+            continue;
+        };
         match insn.op {
             Opcode::SymAddr => {
                 let Some(&sym) = insn.src.first() else {
@@ -135,7 +137,7 @@ fn known_functions(
                 let Some(PseudoKind::Sym(name)) = func.get_pseudo(sym).map(|p| &p.kind) else {
                     continue;
                 };
-                let Some(params) = insn.typ.and_then(|t| function_params(types, t)) else {
+                let Some(params) = insn.typ().and_then(|t| function_params(types, t)) else {
                     continue;
                 };
                 known.insert(target, (name.clone(), params));
@@ -144,10 +146,10 @@ fn known_functions(
             // initializer, whatever the object is declared as.
             Opcode::Load if !insn.is_volatile_access() && insn.src.len() == 1 => {
                 let Some(globals) = globals else { continue };
-                let Some(params) = insn.typ.and_then(|t| function_params(types, t)) else {
+                let Some(params) = insn.typ().and_then(|t| function_params(types, t)) else {
                     continue;
                 };
-                let loc = am.resolve(func, insn.src[0], insn.offset, insn.size, insn.typ);
+                let loc = am.resolve(func, insn.src[0], insn.offset(), insn.size, insn.typ());
                 let (MemBase::Global(global), Some(offset)) = (&loc.base, loc.offset) else {
                     continue;
                 };
@@ -361,7 +363,7 @@ mod tests {
     #[test]
     fn multi_hop_copy_chain_devirtualizes() {
         let (mut func, types) = call_through("chained", Some(1), 1);
-        let ptr = func.blocks[0].insns[1].typ.unwrap();
+        let ptr = func.blocks[0].insns[1].typ().unwrap();
         // Insert %5 = copy %3 right before the indirect call, and redirect call to %5.
         let call_idx = func.blocks[0]
             .insns

@@ -1197,17 +1197,17 @@ impl Aarch64CodeGen {
         // Move return value to x0 (integer), v0 (float), v0+v1 (complex/HFA-2) if present
         if let Some(&src) = insn.src.first() {
             let src_loc = self.get_location(src);
-            let is_complex = insn.typ.is_some_and(|t| types.is_complex_float(t));
+            let is_complex = insn.typ().is_some_and(|t| types.is_complex_float(t));
             // Decide by *type* first, not only by where the value happens to
             // sit. A `long double` produced by an rtlib call lands on the
             // stack, so a location-only test sent it out through emit_move and
             // returned it in x0 instead of q0.
-            let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
+            let is_fp = insn.typ().is_some_and(|t| types.is_float(t))
                 || matches!(src_loc, Loc::VReg(_) | Loc::FImm(..));
             // Check for HFA-2 struct return (e.g., {double, double}).
             // Compute the HFA FP size once; None means not an HFA-2.
             let hfa_ret: Option<(FpFormat, u8)> = if !is_complex {
-                insn.typ.and_then(|t| {
+                insn.typ().and_then(|t| {
                     let k = types.kind(t);
                     // No lower bound: a struct holding one `float`, `double`
                     // or `_Float16` is a one-element HFA and comes back in V0.
@@ -1262,7 +1262,7 @@ impl Aarch64CodeGen {
             let hfa_multi: Option<(FpFormat, u8)> = hfa_ret.filter(|&(_, count)| count >= 2);
 
             // Derive return size from type to avoid 32-bit truncation
-            let ret_typ = insn.typ;
+            let ret_typ = insn.typ();
             let ret_size = ret_typ
                 .map_or(insn.size, |t| types.value_bits(t))
                 .max(Bits::new(32));
@@ -1296,7 +1296,7 @@ impl Aarch64CodeGen {
                         });
                     }
                 } else {
-                    let hfa_bits = insn.typ.map_or(Bits::ZERO, |t| types.value_bits(t));
+                    let hfa_bits = insn.typ().map_or(Bits::ZERO, |t| types.value_bits(t));
                     match src_loc {
                         // Eight bytes or fewer, already loaded into a general
                         // register: move it across. This is the common shape --
@@ -1381,7 +1381,7 @@ impl Aarch64CodeGen {
                     // four. Dereferencing the value's own bytes is what a
                     // two-element half-precision HFA started doing the moment
                     // it became an HFA at all.
-                    let hfa_bits = insn.typ.map_or(Bits::ZERO, |t| types.value_bits(t));
+                    let hfa_bits = insn.typ().map_or(Bits::ZERO, |t| types.value_bits(t));
                     match src_loc {
                         Loc::Stack(offset) if hfa_bits <= Bits::new(64) => {
                             for (i, &dst) in ret_regs[..count].iter().enumerate() {
@@ -1453,16 +1453,16 @@ impl Aarch64CodeGen {
                     Some(src2) => self.emit_gp_pair_move((src, Reg::X0), (src2, Reg::X1)),
                     None => self.emit_move(src, Reg::X0, Bits::new(64)),
                 }
-            } else if let Some(gp_n) =
-                insn.typ
-                    .filter(|t| types.is_complex_integer(*t))
-                    .and_then(|t| {
-                        let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
-                        match abi.classify_return(t, types) {
-                            ArgClass::Direct { classes, .. } => Some(classes.len()),
-                            _ => None,
-                        }
-                    })
+            } else if let Some(gp_n) = insn
+                .typ()
+                .filter(|t| types.is_complex_integer(*t))
+                .and_then(|t| {
+                    let abi = get_abi_for_conv(CallingConv::C, &self.base.target);
+                    match abi.classify_return(t, types) {
+                        ArgClass::Direct { classes, .. } => Some(classes.len()),
+                        _ => None,
+                    }
+                })
             {
                 // A GNU complex integer comes back in X0, or X0+X1 at sixteen
                 // bytes. The `Ret` carries the value's address, as every
@@ -1482,7 +1482,7 @@ impl Aarch64CodeGen {
                 }
             } else if is_complex {
                 let (fp_size, imag_offset) =
-                    complex_fp_info(types, &self.base.target, insn.typ.unwrap());
+                    complex_fp_info(types, &self.base.target, insn.typ().unwrap());
                 match src_loc {
                     Loc::Stack(offset) => {
                         self.push_lir(Aarch64Inst::Ldr {
@@ -1529,7 +1529,10 @@ impl Aarch64CodeGen {
             // sret path has already written it through X8. Narrowed all the
             // same, so that no reader has to re-derive which of the two
             // `kind()` means here.
-            } else if insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
+            } else if insn
+                .typ()
+                .is_some_and(|t| types.kind(t) == TypeKind::Int128)
+            {
                 // __int128 return: lo half → X0, hi half → X1
                 let loc = self.get_location(src);
                 if let Loc::Stack(offset) = loc {
@@ -1555,10 +1558,10 @@ impl Aarch64CodeGen {
                     });
                 }
             } else if is_fp {
-                self.emit_fp_move(src, VReg::V0, insn.typ, ret_size, types);
+                self.emit_fp_move(src, VReg::V0, insn.typ(), ret_size, types);
             } else {
                 self.emit_move(src, Reg::X0, ret_size);
-                self.extend_narrow_int_reg(Reg::X0, insn.typ, types);
+                self.extend_narrow_int_reg(Reg::X0, insn.typ(), types);
             }
         }
 

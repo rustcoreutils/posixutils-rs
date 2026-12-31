@@ -1000,7 +1000,7 @@ mod tests {
                 // A comparison's operand width is its source width; the
                 // result is an `int`.
                 let mut insn = binop_at(op, 32);
-                insn.src_size = Bits::new(size);
+                insn.set_src_size(Bits::new(size));
                 for a in values {
                     for b in values {
                         let (x, y) = (at_width(a, size, signed), at_width(b, size, signed));

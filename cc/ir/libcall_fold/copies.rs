@@ -620,7 +620,7 @@ mod tests {
         let end = def(&insns, memcpy.src[0]);
         assert_eq!(
             (end.op, &end.src[..]),
-            (Opcode::Add, &[d, strlen.target.unwrap()][..])
+            (Opcode::Add, &[d, strlen.target().unwrap()][..])
         );
     }
 
@@ -677,12 +677,12 @@ mod tests {
             (
                 call.extra().func_name.as_deref(),
                 call.extra().known,
-                call.target,
+                call.target(),
                 &call.src[..]
             ),
             (Some("my_strcpy"), Some(LibFn::Strcpy), None, &[d, u][..])
         );
-        assert_eq!(call.typ, Some(fx.types.char_ptr_id));
+        assert_eq!(call.typ(), Some(fx.types.char_ptr_id));
     }
 
     /// Inside `strlen`, `strcat` does not make a call to `strlen`; inside

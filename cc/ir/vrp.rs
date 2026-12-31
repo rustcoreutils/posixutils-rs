@@ -123,7 +123,7 @@ impl Solver {
         let n = func.next_pseudo as usize + 1;
         let mut widths = vec![0; n];
         for insn in func.blocks.iter().flat_map(|bb| &bb.insns) {
-            if let Some(w) = insn.target.and_then(|t| widths.get_mut(t.0 as usize)) {
+            if let Some(w) = insn.target().and_then(|t| widths.get_mut(t.0 as usize)) {
                 *w = insn.size.get();
             }
             if insn.op == Opcode::Asm {
@@ -634,14 +634,14 @@ impl SparseAnalysis for Solver {
 
     fn transfer(&self, insn: &Instruction, block: BasicBlockId) -> RVal {
         let target_width = insn
-            .target
+            .target()
             .map(|t| self.width_of(t))
             .unwrap_or(insn.size.get());
 
         match insn.op {
             Opcode::Copy | Opcode::PhiSource => self.operand(block, insn.src[0], insn.size.get()),
 
-            Opcode::SetVal => match insn.target.and_then(|t| self.const_of(t)) {
+            Opcode::SetVal => match insn.target().and_then(|t| self.const_of(t)) {
                 Some(v) => match Range::at(insn.size.get()) {
                     Some(w) => RVal::Known(Range::from_const(w, v)),
                     None => RVal::Bottom,
@@ -651,7 +651,7 @@ impl SparseAnalysis for Solver {
 
             Opcode::Phi => {
                 let mut acc = RVal::Top;
-                for (pred, src) in &insn.phi_list {
+                for (pred, src) in insn.phi_list() {
                     if !self.core.is_edge_executable(*pred, block) {
                         continue;
                     }
@@ -711,7 +711,7 @@ impl SparseAnalysis for Solver {
     fn after_terminator(&mut self, func: &Function, (b, i): Site) {
         let insn = &func.blocks[b].insns[i];
         let (Opcode::Cbr, Some(t), Some(f), Some(&c)) =
-            (insn.op, insn.bb_true, insn.bb_false, insn.src.first())
+            (insn.op, insn.bb_true(), insn.bb_false(), insn.src.first())
         else {
             return;
         };
@@ -880,13 +880,13 @@ mod tests {
             .with_target(PseudoId(22))
             .with_src(PseudoId(7))
             .with_type_and_size(i32t, Bits::new(32));
-        ps0.phi_list.push((BasicBlockId(2), PseudoId(21)));
+        ps0.phi_list_mut().push((BasicBlockId(2), PseudoId(21)));
         l0.add_insn(ps0);
         let mut cbr = Instruction::new(Opcode::Cbr).with_src(PseudoId(5));
-        cbr.bb_true = Some(BasicBlockId(2));
-        cbr.bb_false = Some(BasicBlockId(1));
+        cbr.set_bb_true(Some(BasicBlockId(2)));
+        cbr.set_bb_false(Some(BasicBlockId(1)));
         l0.add_insn(cbr);
-        l0.children = vec![BasicBlockId(2), BasicBlockId(1)];
+        l0.children = (vec![BasicBlockId(2), BasicBlockId(1)]).into();
 
         let mut l1 = BasicBlock::new(BasicBlockId(1));
         l1.add_insn(Instruction::binop(
@@ -901,8 +901,8 @@ mod tests {
             .with_target(PseudoId(11))
             .with_src(PseudoId(10))
             .with_type_and_size(i64t, Bits::new(64));
-        zext.src_typ = Some(i32t);
-        zext.src_size = Bits::new(32);
+        zext.set_src_typ(Some(i32t));
+        zext.set_src_size(Bits::new(32));
         l1.add_insn(zext);
         l1.add_insn(Instruction::compare(
             Opcode::SetB,
@@ -915,27 +915,27 @@ mod tests {
             .with_target(PseudoId(23))
             .with_src(PseudoId(18))
             .with_type_and_size(i32t, Bits::new(32));
-        ps1.phi_list.push((BasicBlockId(2), PseudoId(21)));
+        ps1.phi_list_mut().push((BasicBlockId(2), PseudoId(21)));
         l1.add_insn(ps1);
         let mut br = Instruction::new(Opcode::Br);
-        br.bb_true = Some(BasicBlockId(2));
+        br.set_bb_true(Some(BasicBlockId(2)));
         l1.add_insn(br);
-        l1.children = vec![BasicBlockId(2)];
-        l1.parents = vec![BasicBlockId(0)];
+        l1.children = (vec![BasicBlockId(2)]).into();
+        l1.parents = (vec![BasicBlockId(0)]).into();
 
         let mut l2 = BasicBlock::new(BasicBlockId(2));
         let mut phi = Instruction::new(Opcode::Phi)
             .with_target(PseudoId(21))
             .with_type_and_size(i32t, Bits::new(32));
-        phi.phi_list.push((BasicBlockId(0), PseudoId(22)));
-        phi.phi_list.push((BasicBlockId(1), PseudoId(23)));
+        phi.phi_list_mut().push((BasicBlockId(0), PseudoId(22)));
+        phi.phi_list_mut().push((BasicBlockId(1), PseudoId(23)));
         l2.add_insn(phi);
         let mut guard = Instruction::new(Opcode::Cbr).with_src(PseudoId(21));
-        guard.bb_true = Some(BasicBlockId(5));
-        guard.bb_false = Some(BasicBlockId(3));
+        guard.set_bb_true(Some(BasicBlockId(5)));
+        guard.set_bb_false(Some(BasicBlockId(3)));
         l2.add_insn(guard);
-        l2.children = vec![BasicBlockId(5), BasicBlockId(3)];
-        l2.parents = vec![BasicBlockId(0), BasicBlockId(1)];
+        l2.children = (vec![BasicBlockId(5), BasicBlockId(3)]).into();
+        l2.parents = (vec![BasicBlockId(0), BasicBlockId(1)]).into();
 
         let mut l3 = BasicBlock::new(BasicBlockId(3));
         l3.add_insn(Instruction::call(
@@ -947,22 +947,22 @@ mod tests {
             Bits::new(0),
         ));
         let mut br3 = Instruction::new(Opcode::Br);
-        br3.bb_true = Some(BasicBlockId(5));
+        br3.set_bb_true(Some(BasicBlockId(5)));
         l3.add_insn(br3);
-        l3.children = vec![BasicBlockId(5)];
-        l3.parents = vec![BasicBlockId(2)];
+        l3.children = (vec![BasicBlockId(5)]).into();
+        l3.parents = (vec![BasicBlockId(2)]).into();
 
         let mut l5 = BasicBlock::new(BasicBlockId(5));
         l5.add_insn(Instruction::ret(None));
-        l5.parents = vec![BasicBlockId(2), BasicBlockId(3)];
+        l5.parents = (vec![BasicBlockId(2), BasicBlockId(3)]).into();
 
         // A second way into `.L1` makes the edge fact unusable.
         let mut l9 = BasicBlock::new(BasicBlockId(9));
         if extra_pred_on_l1 {
             let mut b9 = Instruction::new(Opcode::Br);
-            b9.bb_true = Some(BasicBlockId(1));
+            b9.set_bb_true(Some(BasicBlockId(1)));
             l9.add_insn(b9);
-            l9.children = vec![BasicBlockId(1)];
+            l9.children = (vec![BasicBlockId(1)]).into();
             l1.parents.push(BasicBlockId(9));
         }
 
@@ -983,7 +983,7 @@ mod tests {
             .get_block(BasicBlockId(2))
             .and_then(|b| b.insns.last())
             .unwrap();
-        guard.op == Opcode::Br && guard.bb_true == Some(BasicBlockId(5))
+        guard.op == Opcode::Br && guard.bb_true() == Some(BasicBlockId(5))
     }
 
     /// The headline: `var <= 0` being false gives `var >= 1` on that edge,
@@ -1060,8 +1060,12 @@ mod tests {
         let mut func = range_guard(false);
         run(&mut func);
         let l2 = func.get_block(BasicBlockId(2)).unwrap();
-        assert_eq!(l2.children, vec![BasicBlockId(5)], "dropped edge removed");
-        assert_eq!(l2.insns.last().unwrap().bb_false, None, "no stale target");
+        assert_eq!(
+            l2.children.as_slice(),
+            &[BasicBlockId(5)],
+            "dropped edge removed"
+        );
+        assert_eq!(l2.insns.last().unwrap().bb_false(), None, "no stale target");
         let l3 = func.get_block(BasicBlockId(3)).unwrap();
         assert!(
             !l3.parents.contains(&BasicBlockId(2)),
@@ -1088,19 +1092,19 @@ mod tests {
             .with_target(PseudoId(3))
             .with_src(PseudoId(1))
             .with_type_and_size(i32t, Bits::new(32));
-        ps.phi_list.push((BasicBlockId(1), PseudoId(5)));
+        ps.phi_list_mut().push((BasicBlockId(1), PseudoId(5)));
         entry.add_insn(ps);
         let mut b = Instruction::new(Opcode::Br);
-        b.bb_true = Some(BasicBlockId(1));
+        b.set_bb_true(Some(BasicBlockId(1)));
         entry.add_insn(b);
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
 
         let mut body = BasicBlock::new(BasicBlockId(1));
         let mut phi = Instruction::new(Opcode::Phi)
             .with_target(PseudoId(5))
             .with_type_and_size(i32t, Bits::new(32));
-        phi.phi_list.push((BasicBlockId(0), PseudoId(3)));
-        phi.phi_list.push((BasicBlockId(1), PseudoId(7)));
+        phi.phi_list_mut().push((BasicBlockId(0), PseudoId(3)));
+        phi.phi_list_mut().push((BasicBlockId(1), PseudoId(7)));
         body.add_insn(phi);
         body.add_insn(Instruction::binop(
             Opcode::Add,
@@ -1114,19 +1118,19 @@ mod tests {
             .with_target(PseudoId(7))
             .with_src(PseudoId(6))
             .with_type_and_size(i32t, Bits::new(32));
-        ps2.phi_list.push((BasicBlockId(1), PseudoId(5)));
+        ps2.phi_list_mut().push((BasicBlockId(1), PseudoId(5)));
         body.add_insn(ps2);
         // Exit on something the pass cannot know.
         let mut cbr = Instruction::new(Opcode::Cbr).with_src(PseudoId(9));
-        cbr.bb_true = Some(BasicBlockId(1));
-        cbr.bb_false = Some(BasicBlockId(2));
+        cbr.set_bb_true(Some(BasicBlockId(1)));
+        cbr.set_bb_false(Some(BasicBlockId(2)));
         body.add_insn(cbr);
-        body.children = vec![BasicBlockId(1), BasicBlockId(2)];
-        body.parents = vec![BasicBlockId(0), BasicBlockId(1)];
+        body.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
+        body.parents = (vec![BasicBlockId(0), BasicBlockId(1)]).into();
 
         let mut exit = BasicBlock::new(BasicBlockId(2));
         exit.add_insn(Instruction::ret(None));
-        exit.parents = vec![BasicBlockId(1)];
+        exit.parents = (vec![BasicBlockId(1)]).into();
 
         f.add_block(entry);
         f.add_block(body);
@@ -1185,28 +1189,28 @@ mod tests {
             .with_target(PseudoId(10))
             .with_src(PseudoId(2))
             .with_type_and_size(i64t, Bits::new(64));
-        ps0.phi_list.push((BasicBlockId(1), PseudoId(12)));
+        ps0.phi_list_mut().push((BasicBlockId(1), PseudoId(12)));
         l0.add_insn(ps0);
         let mut br = Instruction::new(Opcode::Br);
-        br.bb_true = Some(BasicBlockId(1));
+        br.set_bb_true(Some(BasicBlockId(1)));
         l0.add_insn(br);
-        l0.children = vec![BasicBlockId(1)];
+        l0.children = (vec![BasicBlockId(1)]).into();
 
         let mut l1 = BasicBlock::new(BasicBlockId(1));
         let mut phi = Instruction::new(Opcode::Phi)
             .with_target(PseudoId(12))
             .with_type_and_size(i64t, Bits::new(64));
-        phi.src = vec![PseudoId(10), PseudoId(11)];
-        phi.phi_list = vec![
+        phi.src = (vec![PseudoId(10), PseudoId(11)]).into();
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(0), PseudoId(10)),
             (BasicBlockId(5), PseudoId(11)),
         ];
         l1.add_insn(phi);
         let mut cbr = Instruction::new(Opcode::Cbr).with_src(PseudoId(1));
-        cbr.bb_true = Some(BasicBlockId(2));
-        cbr.bb_false = Some(BasicBlockId(4));
+        cbr.set_bb_true(Some(BasicBlockId(2)));
+        cbr.set_bb_false(Some(BasicBlockId(4)));
         l1.add_insn(cbr);
-        l1.children = vec![BasicBlockId(2), BasicBlockId(4)];
+        l1.children = (vec![BasicBlockId(2), BasicBlockId(4)]).into();
 
         let mut l2 = BasicBlock::new(BasicBlockId(2));
         l2.add_insn(Instruction::binop(
@@ -1247,10 +1251,10 @@ mod tests {
                 .with_type_and_size(types.int_id, Bits::new(32)),
         );
         let mut cbr2 = Instruction::new(Opcode::Cbr).with_src(PseudoId(17));
-        cbr2.bb_true = Some(BasicBlockId(3));
-        cbr2.bb_false = Some(BasicBlockId(5));
+        cbr2.set_bb_true(Some(BasicBlockId(3)));
+        cbr2.set_bb_false(Some(BasicBlockId(5)));
         l2.add_insn(cbr2);
-        l2.children = vec![BasicBlockId(3), BasicBlockId(5)];
+        l2.children = (vec![BasicBlockId(3), BasicBlockId(5)]).into();
 
         let mut l3 = BasicBlock::new(BasicBlockId(3));
         l3.add_insn(
@@ -1277,12 +1281,12 @@ mod tests {
             .with_target(PseudoId(11))
             .with_src(PseudoId(13))
             .with_type_and_size(i64t, Bits::new(64));
-        ps1.phi_list.push((BasicBlockId(1), PseudoId(12)));
+        ps1.phi_list_mut().push((BasicBlockId(1), PseudoId(12)));
         l5.add_insn(ps1);
         let mut back = Instruction::new(Opcode::Br);
-        back.bb_true = Some(BasicBlockId(1));
+        back.set_bb_true(Some(BasicBlockId(1)));
         l5.add_insn(back);
-        l5.children = vec![BasicBlockId(1)];
+        l5.children = (vec![BasicBlockId(1)]).into();
 
         f.entry = BasicBlockId(0);
         f.blocks = vec![l0, l1, l2, l3, l4, l5];
@@ -1301,7 +1305,7 @@ mod tests {
         let copy = l3
             .insns
             .iter()
-            .find(|i| i.target == Some(PseudoId(20)))
+            .find(|i| i.target() == Some(PseudoId(20)))
             .expect("the copy survives");
         let v = copy.src[0];
         assert!(
@@ -1377,7 +1381,7 @@ mod tests {
             (int, Bits::new(32)),
         ));
         b0.add_insn(Instruction::cbr(PseudoId(1), l1, l2));
-        b0.children = vec![l1, l2];
+        b0.children = (vec![l1, l2]).into();
 
         let mut b1 = BasicBlock::new(l1);
         let mut count = Instruction::unop(
@@ -1387,8 +1391,8 @@ mod tests {
             int,
             Bits::new(32),
         );
-        count.src_typ = Some(int);
-        count.src_size = Bits::new(32);
+        count.set_src_typ(Some(int));
+        count.set_src_size(Bits::new(32));
         b1.add_insn(count);
         b1.add_insn(Instruction::compare(
             Opcode::SetNe,
@@ -1398,12 +1402,12 @@ mod tests {
             (int, Bits::new(32)),
         ));
         b1.add_insn(Instruction::cbr(PseudoId(4), l3, l2));
-        b1.parents = vec![l0];
-        b1.children = vec![l3, l2];
+        b1.parents = (vec![l0]).into();
+        b1.children = (vec![l3, l2]).into();
 
         let mut b2 = BasicBlock::new(l2);
         b2.add_insn(Instruction::ret(None));
-        b2.parents = vec![l0, l1];
+        b2.parents = (vec![l0, l1]).into();
 
         let mut b3 = BasicBlock::new(l3);
         b3.add_insn(Instruction::call(
@@ -1415,7 +1419,7 @@ mod tests {
             Bits::new(0),
         ));
         b3.add_insn(Instruction::ret(None));
-        b3.parents = vec![l1];
+        b3.parents = (vec![l1]).into();
 
         for bb in [b0, b1, b2, b3] {
             f.add_block(bb);
@@ -1428,7 +1432,7 @@ mod tests {
     fn vrp_folds_a_constant_popcount() {
         let decided = |f: &Function| {
             let t = f.get_block(BasicBlockId(1)).unwrap().insns.last().unwrap();
-            t.op == Opcode::Br && t.bb_true == Some(BasicBlockId(2))
+            t.op == Opcode::Br && t.bb_true() == Some(BasicBlockId(2))
         };
 
         let mut other = popcount_under_an_edge();

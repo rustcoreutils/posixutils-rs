@@ -290,7 +290,7 @@ pub(crate) fn reuse_calls(m: &mut Module, t: &TypeTable) {
                 let Some(name) = i.local_callee().filter(|n| pure.contains(*n)) else {
                     continue;
                 };
-                let Some(id) = i.target else { continue };
+                let Some(id) = i.target() else { continue };
                 if !matches!(i.size.get(), 32 | 64)
                     || i.extra().indirect_target.is_some()
                     || i.extra().returns_twice_call
@@ -305,20 +305,18 @@ pub(crate) fn reuse_calls(m: &mut Module, t: &TypeTable) {
                     name.to_owned(),
                     i.src.clone(),
                     i.extra().arg_types.clone(),
-                    i.typ,
+                    i.typ(),
                     i.size,
                 );
                 let first = *calls.entry(key).or_insert(id);
                 if first != id {
-                    *i = Instruction {
-                        op: Opcode::Copy,
-                        src: vec![first],
-                        target: Some(id),
-                        typ: i.typ,
-                        size: i.size,
-                        pos: i.pos,
-                        ..Instruction::new(Opcode::Copy)
-                    };
+                    let mut copy = Instruction::new(Opcode::Copy)
+                        .with_target(id)
+                        .with_src(first);
+                    copy.set_typ(i.typ());
+                    copy.size = i.size;
+                    copy.pos = i.pos;
+                    *i = copy;
                     changed = true;
                 }
             }

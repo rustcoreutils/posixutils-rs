@@ -145,8 +145,8 @@ impl<'a> Builder<'a> {
     ) -> PseudoId {
         let t = self.func.alloc_pseudo();
         let mut insn = Instruction::unop(op, t, src, to, self.bits(to));
-        insn.src_size = self.bits(from);
-        insn.src_typ = Some(from);
+        insn.set_src_size(self.bits(from));
+        insn.set_src_typ(Some(from));
         self.push(insn);
         t
     }
@@ -218,7 +218,7 @@ mod tests {
                 (Opcode::Copy, bits(ptr)),
             ]
         );
-        assert_eq!(out[2].src_size, bits(uchar));
+        assert_eq!(out[2].src_size(), bits(uchar));
         assert_eq!(out[5].operand_width(), bits(ulong));
     }
 }

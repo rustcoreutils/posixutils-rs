@@ -210,7 +210,7 @@ impl DseCtx<'_> {
                 if let Some(j) = last.replace(i) {
                     let prev = &func.blocks[b].insns[j];
                     if prev.src.first() == insn.src.first()
-                        && prev.offset == insn.offset
+                        && prev.offset() == insn.offset()
                         && prev.size == insn.size
                     {
                         kills.push((b, j));
@@ -570,14 +570,14 @@ mod tests {
 
     fn br(to: u32) -> Instruction {
         let mut i = Instruction::new(Opcode::Br);
-        i.bb_true = Some(BasicBlockId(to));
+        i.set_bb_true(Some(BasicBlockId(to)));
         i
     }
 
     fn cbr(cond: PseudoId, t: u32, e: u32) -> Instruction {
         let mut i = Instruction::new(Opcode::Cbr).with_src(cond);
-        i.bb_true = Some(BasicBlockId(t));
-        i.bb_false = Some(BasicBlockId(e));
+        i.set_bb_true(Some(BasicBlockId(t)));
+        i.set_bb_false(Some(BasicBlockId(e)));
         i
     }
 

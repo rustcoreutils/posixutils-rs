@@ -411,7 +411,11 @@ mod tests {
         let mut fx = Fixture::new();
         let a = lit(&mut fx, "a");
         call(&mut fx, LibFn::Printf, &[a]);
-        fx.func().blocks[0].insns.last_mut().unwrap().target = None;
+        fx.func().blocks[0]
+            .insns
+            .last_mut()
+            .unwrap()
+            .set_target(None);
         assert_eq!(folds(&mut fx).len(), 1);
     }
 
@@ -619,10 +623,10 @@ mod tests {
         assert_eq!(puts.extra().func_name.as_deref(), Some("puts"));
         assert_eq!(puts.extra().known, Some(LibFn::Puts));
         assert!(puts.extra().abi_info.is_some());
-        assert_eq!(puts.target, None);
+        assert_eq!(puts.target(), None);
         assert!(!insns
             .iter()
-            .any(|i| [Some(r), Some(dropped)].contains(&i.target)));
+            .any(|i| [Some(r), Some(dropped)].contains(&i.target())));
         assert_eq!(first_arg_symbol(&fx, &insns, puts), label);
     }
 
@@ -663,7 +667,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].extra().func_name.as_deref(), Some("fwrite"));
         assert_eq!(
-            (calls[0].typ, calls[0].size.get()),
+            (calls[0].typ(), calls[0].size.get()),
             (Some(fx.types.ulong_id), 64)
         );
         assert_eq!(calls[0].src[3], fp.0);

@@ -59,19 +59,19 @@ impl Aarch64Mapper {
 
         let make_fcvt = |dst, src, from_typ, from_bits, to_typ, to_bits| {
             let mut c = Instruction::unop(Opcode::FCvtF, dst, src, to_typ, to_bits);
-            c.src_typ = Some(from_typ);
-            c.src_size = from_bits;
+            c.set_src_typ(Some(from_typ));
+            c.set_src_size(from_bits);
             c.pos = pos;
             c
         };
 
         match insn.op {
             Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
-                let typ = insn.typ?;
+                let typ = insn.typ()?;
                 if types.kind(typ) != TypeKind::Float16 {
                     return None;
                 }
-                let result = insn.target?;
+                let result = insn.target()?;
                 let lhs = ctx.func.create_reg_pseudo();
                 let rhs = ctx.func.create_reg_pseudo();
                 let res_f = ctx.func.create_reg_pseudo();
@@ -85,11 +85,11 @@ impl Aarch64Mapper {
                 ]))
             }
             Opcode::FNeg => {
-                let typ = insn.typ?;
+                let typ = insn.typ()?;
                 if types.kind(typ) != TypeKind::Float16 {
                     return None;
                 }
-                let result = insn.target?;
+                let result = insn.target()?;
                 let src_f = ctx.func.create_reg_pseudo();
                 let res_f = ctx.func.create_reg_pseudo();
                 let mut neg = Instruction::unop(Opcode::FNeg, res_f, src_f, float_typ, float_bits);
@@ -115,11 +115,14 @@ impl Aarch64Mapper {
                 let lhs = ctx.func.create_reg_pseudo();
                 let rhs = ctx.func.create_reg_pseudo();
                 let mut cmp = insn.clone();
-                cmp.src = vec![lhs, rhs];
-                cmp.src_typ = Some(float_typ);
-                cmp.src_size = float_bits;
-                if cmp.typ.is_some_and(|t| types.kind(t) == TypeKind::Float16) {
-                    cmp.typ = Some(float_typ);
+                cmp.src = crate::ir::SmallOps::from([lhs, rhs]);
+                cmp.set_src_typ(Some(float_typ));
+                cmp.set_src_size(float_bits);
+                if cmp
+                    .typ()
+                    .is_some_and(|t| types.kind(t) == TypeKind::Float16)
+                {
+                    cmp.set_typ(Some(float_typ));
                     cmp.size = float_bits;
                 }
                 Some(MappedInsn::Replace(vec![
@@ -129,15 +132,15 @@ impl Aarch64Mapper {
                 ]))
             }
             Opcode::FCvtS | Opcode::FCvtU => {
-                let src_typ = insn.src_typ?;
+                let src_typ = insn.src_typ()?;
                 if types.kind(src_typ) != TypeKind::Float16 {
                     return None;
                 }
                 let src_f = ctx.func.create_reg_pseudo();
                 let mut conv = insn.clone();
-                conv.src = vec![src_f];
-                conv.src_typ = Some(float_typ);
-                conv.src_size = float_bits;
+                conv.src = crate::ir::SmallOps::from([src_f]);
+                conv.set_src_typ(Some(float_typ));
+                conv.set_src_size(float_bits);
                 Some(MappedInsn::Replace(vec![
                     make_fcvt(
                         src_f,
@@ -151,15 +154,15 @@ impl Aarch64Mapper {
                 ]))
             }
             Opcode::SCvtF | Opcode::UCvtF => {
-                let dst_typ = insn.typ?;
+                let dst_typ = insn.typ()?;
                 if types.kind(dst_typ) != TypeKind::Float16 {
                     return None;
                 }
-                let result = insn.target?;
+                let result = insn.target()?;
                 let res_f = ctx.func.create_reg_pseudo();
                 let mut conv = insn.clone();
-                conv.target = Some(res_f);
-                conv.typ = Some(float_typ);
+                conv.set_target(Some(res_f));
+                conv.set_typ(Some(float_typ));
                 conv.size = float_bits;
                 Some(MappedInsn::Replace(vec![
                     conv,
@@ -311,7 +314,7 @@ mod tests {
             (types.int_id, Bits::new(128)),
             (types.int_id, Bits::new(32)),
         );
-        insn.src_typ = Some(types.longdouble_id);
+        insn.set_src_typ(Some(types.longdouble_id));
         let mut func = make_minimal_func(&types);
         let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), "__lttf2", Opcode::SetLt);
@@ -323,7 +326,7 @@ mod tests {
             (types.int_id, Bits::new(128)),
             (types.int_id, Bits::new(32)),
         );
-        insn.src_typ = Some(types.longdouble_id);
+        insn.set_src_typ(Some(types.longdouble_id));
         let mut func = make_minimal_func(&types);
         let mut ctx = MappingCtx::new(&mut func, &types, &target);
         assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), "__eqtf2", Opcode::SetEq);
@@ -353,7 +356,7 @@ mod tests {
                 (types.int_id, Bits::new(128)),
                 (types.int_id, Bits::new(32)),
             );
-            insn.src_typ = Some(types.longdouble_id);
+            insn.set_src_typ(Some(types.longdouble_id));
             let mut func = make_minimal_func(&types);
             let mut ctx = MappingCtx::new(&mut func, &types, &target);
             assert_cmp_libcall(&mapper.map_insn(&insn, &mut ctx), name, int_op);
@@ -372,7 +375,7 @@ mod tests {
             (types.int_id, Bits::new(128)),
             (types.int_id, Bits::new(32)),
         );
-        insn.src_typ = Some(types.longdouble_id);
+        insn.set_src_typ(Some(types.longdouble_id));
         let mut func = make_minimal_func(&types);
         let mut ctx = MappingCtx::new(&mut func, &types, &target);
         Aarch64Mapper.map_insn(&insn, &mut ctx);
@@ -540,10 +543,10 @@ mod tests {
                     .expect("a half <-> float conversion");
                 let (half, single) = if matches!(op, Opcode::SCvtF | Opcode::UCvtF) {
                     assert_eq!(ops, [Opcode::Call, Opcode::FCvtF]);
-                    (fcvt.typ, fcvt.src_typ)
+                    (fcvt.typ(), fcvt.src_typ())
                 } else {
                     assert_eq!(ops, [Opcode::FCvtF, Opcode::Call]);
-                    (fcvt.src_typ, fcvt.typ)
+                    (fcvt.src_typ(), fcvt.typ())
                 };
                 assert_eq!(half, Some(types.float16_id));
                 assert_eq!(single, Some(types.float_id));

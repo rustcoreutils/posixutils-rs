@@ -483,14 +483,15 @@ impl Aarch64CodeGen {
             Some(&s) => s,
             None => return,
         };
-        let target = match insn.target {
+        let target = match insn.target() {
             Some(t) => t,
             None => return,
         };
         let dst_loc = self.get_location(target);
 
         // Check if this is an FP load
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t)) || matches!(dst_loc, Loc::VReg(_));
+        let is_fp =
+            insn.typ().is_some_and(|t| types.is_float(t)) || matches!(dst_loc, Loc::VReg(_));
 
         if is_fp {
             self.emit_fp_load(insn, types);
@@ -517,7 +518,7 @@ impl Aarch64CodeGen {
                     }
                     ComputedAddr::Global(name) => {
                         self.emit_load_addr(&name, Reg::X16);
-                        if insn.offset != 0 {
+                        if insn.offset() != 0 {
                             self.push_lir(Aarch64Inst::Add {
                                 size: OperandSize::B64,
                                 src1: Reg::X16,
@@ -551,7 +552,7 @@ impl Aarch64CodeGen {
         // Sign- or zero-extend by the type's signedness. `is_unsigned`
         // answers for plain `char` per the target, so there is nothing to
         // special-case here.
-        let is_unsigned = insn.typ.is_some_and(|t| types.is_unsigned(t));
+        let is_unsigned = insn.typ().is_some_and(|t| types.is_unsigned(t));
 
         // Helper to emit the appropriate load instruction
         let emit_load_lir = |this: &mut Self, mem_addr: MemAddr| match mem_size.get() {
@@ -641,7 +642,7 @@ impl Aarch64CodeGen {
         // `emit_struct_store` below rejects V registers with an ICE, so a
         // 128-bit `long double` must be routed through `emit_fp_store`.
         let value_loc = self.get_location(value);
-        let is_fp = insn.typ.is_some_and(|t| types.is_float(t))
+        let is_fp = insn.typ().is_some_and(|t| types.is_float(t))
             || matches!(value_loc, Loc::VReg(_) | Loc::FImm(..));
         if is_fp {
             self.emit_fp_store(insn, types);
@@ -667,7 +668,7 @@ impl Aarch64CodeGen {
         let store_size = OperandSize::from_bits(SymSlot::store_bits(
             self.sym_slots.get(&addr),
             mem_size,
-            insn.offset,
+            insn.offset(),
         ));
 
         // Use widened size for register load when store is widened
@@ -731,7 +732,7 @@ impl Aarch64CodeGen {
                         addr: self.loc_mem(loc).unwrap(),
                         dst,
                     });
-                    if insn.offset != 0 {
+                    if insn.offset() != 0 {
                         self.push_lir(Aarch64Inst::Add {
                             size: OperandSize::B64,
                             src1: dst,
@@ -742,7 +743,7 @@ impl Aarch64CodeGen {
                 }
             }
             Loc::Reg(r) => {
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(Aarch64Inst::Add {
                         size: OperandSize::B64,
                         src1: r,
@@ -759,7 +760,7 @@ impl Aarch64CodeGen {
             }
             Loc::Global(ref name) => {
                 self.emit_load_addr(name, dst);
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(Aarch64Inst::Add {
                         size: OperandSize::B64,
                         src1: dst,
@@ -770,7 +771,7 @@ impl Aarch64CodeGen {
             }
             Loc::Imm(_) => {
                 self.emit_move(addr, dst, Bits::new(64));
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(Aarch64Inst::Add {
                         size: OperandSize::B64,
                         src1: dst,
@@ -812,7 +813,7 @@ impl Aarch64CodeGen {
         // / vector value slot; otherwise it is a spilled or stacked pointer to
         // the source aggregate and must be loaded from its slot.
         let value_is_storage = self.pseudos.is_sym(value)
-            || insn.typ.is_some_and(|t| {
+            || insn.typ().is_some_and(|t| {
                 matches!(
                     types.kind(t),
                     crate::types::TypeKind::Int128 | crate::types::TypeKind::Vector
@@ -915,7 +916,7 @@ impl Aarch64CodeGen {
             }
             ComputedAddr::Global(name) => {
                 self.emit_load_addr(&name, Reg::X16);
-                if insn.offset != 0 {
+                if insn.offset() != 0 {
                     self.push_lir(Aarch64Inst::Add {
                         size: OperandSize::B64,
                         src1: Reg::X16,

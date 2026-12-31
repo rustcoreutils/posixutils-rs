@@ -15,6 +15,7 @@ libc.workspace = true
 # cflow analyzes object files as well as source (POSIX cflow INPUT FILES).
 object = { version = "0", default-features = false, features = ["read", "std"] }
 plib = { path = "../plib" }
+smallvec = "1"
 # cflow shells out to lex/yacc for .l/.y operands and needs a scratch directory.
 
 [build-dependencies]

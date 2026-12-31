@@ -269,7 +269,7 @@ mod tests {
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.add_insn(Instruction::new(Opcode::Entry));
         let mut call = Instruction::new(Opcode::Call);
-        call.target = Some(PseudoId(0));
+        call.set_target(Some(PseudoId(0)));
         call.extra_mut().func_name = Some("callee".into());
         bb.add_insn(call);
         bb.add_insn(Instruction::ret(None));

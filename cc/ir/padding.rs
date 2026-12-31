@@ -560,7 +560,7 @@ mod tests {
         let base_offset = |addr: PseudoId| -> i64 {
             insns
                 .iter()
-                .find(|i| i.op == Opcode::Add && i.target == Some(addr))
+                .find(|i| i.op == Opcode::Add && i.target() == Some(addr))
                 .and_then(|i| i.src.iter().find_map(|&s| func.const_val(s)))
                 .unwrap_or(0) as i64
         };
@@ -572,18 +572,18 @@ mod tests {
                     let mask = insn.src.iter().find_map(|&s| func.const_val(s)).unwrap();
                     let store = insns
                         .iter()
-                        .find(|i| i.op == Opcode::Store && i.src.get(1) == insn.target.as_ref())
+                        .find(|i| i.op == Opcode::Store && i.src.get(1) == insn.target().as_ref())
                         .unwrap();
                     assert_eq!(
                         store.size,
                         Bits::new(8),
                         "a partial byte is stored as a byte"
                     );
-                    masks.push((store.offset, mask));
+                    masks.push((store.offset(), mask));
                 }
                 Opcode::Store if func.const_val(insn.src[1]) == Some(0) => {
                     zeros.push((
-                        base_offset(insn.src[0]) + insn.offset,
+                        base_offset(insn.src[0]) + insn.offset(),
                         insn.size.bytes_exact(),
                     ));
                 }

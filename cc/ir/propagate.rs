@@ -71,15 +71,14 @@ pub(crate) fn fold_target_to_const(
     let folded_phis = {
         let insn = &mut func.blocks[b].insns[i];
         let phis = if was_phi {
-            std::mem::take(&mut insn.phi_list)
+            std::mem::take(insn.phi_list_mut())
         } else {
-            insn.phi_list.clear();
+            insn.clear_phi_list();
             Vec::new()
         };
         insn.op = Opcode::Copy;
-        insn.src = vec![c];
-        insn.src_typ = None;
-        insn.src_size = Bits::new(0);
+        insn.src = super::SmallOps::from([c]);
+        insn.clear_payload();
         phis
     };
     if was_phi {
@@ -112,7 +111,7 @@ fn kill_phi_sources(func: &mut Function, folded_phis: &[(BasicBlockId, PseudoId)
     for &(pred_bb, phisrc_target) in folded_phis {
         if let Some(pred) = func.get_block_mut(pred_bb) {
             for insn in &mut pred.insns {
-                if insn.op == Opcode::PhiSource && insn.target == Some(phisrc_target) {
+                if insn.op == Opcode::PhiSource && insn.target() == Some(phisrc_target) {
                     insn.kill();
                     break;
                 }
@@ -130,7 +129,7 @@ fn rewritable(insn: &Instruction) -> bool {
     // incoming value: it scans for the opcode, not for `Phi.phi_list`.
     // Rewriting one silently deletes that incoming value. Propagate
     // *through* it, never over it. A `SetVal` is already a constant.
-    insn.target.is_some()
+    insn.target().is_some()
         && insn.effect(None) != InsnEffect::Observable
         && !matches!(insn.op, Opcode::PhiSource | Opcode::SetVal | Opcode::Nop)
 }
@@ -153,7 +152,7 @@ pub(crate) fn fold_target_to_setval(func: &mut Function, (b, i): Site, value: Co
     if !rewritable(insn) {
         return false;
     }
-    let (Some(target), Some(typ)) = (insn.target, insn.typ) else {
+    let (Some(target), Some(typ)) = (insn.target(), insn.typ()) else {
         return false;
     };
     let (size, pos) = (insn.size, insn.pos);
@@ -162,7 +161,7 @@ pub(crate) fn fold_target_to_setval(func: &mut Function, (b, i): Site, value: Co
     }
     let was_phi = func.blocks[b].insns[i].op == Opcode::Phi;
     let folded_phis = if was_phi {
-        std::mem::take(&mut func.blocks[b].insns[i].phi_list)
+        std::mem::take(func.blocks[b].insns[i].phi_list_mut())
     } else {
         Vec::new()
     };
@@ -189,7 +188,7 @@ pub(crate) fn retarget_terminator(func: &mut Function, b: usize, taken: BasicBlo
     let Some(term) = func.blocks[b].insns.last() else {
         return false;
     };
-    if term.op == Opcode::Br && term.bb_true == Some(taken) {
+    if term.op == Opcode::Br && term.bb_true() == Some(taken) {
         return false;
     }
     let before = term.control_targets();
@@ -252,7 +251,7 @@ pub(crate) fn switch_taken(insn: &Instruction, v: i128) -> Option<BasicBlockId> 
     // The backend prefers the type's width when the instruction carries one.
     // Without a `TypeTable` that width is unknowable, so such a switch is
     // left alone. Every `Switch` the linearizer builds has `typ: None`.
-    if insn.typ.is_some() {
+    if insn.typ().is_some() {
         return None;
     }
     let w = if insn.size.max(Bits::new(32)) > Bits::new(32) {
@@ -310,20 +309,20 @@ mod tests {
             Bits::new(32),
         ));
         b0.add_insn(Instruction::cbr(PseudoId(1), l1, l2));
-        b0.children = vec![l1, l2];
+        b0.children = (vec![l1, l2]).into();
         f.add_block(b0);
         for (id, src) in [(l1, 10u32), (l2, 11)] {
             let mut b = BasicBlock::new(id);
             let mut ps = Instruction::phi_source(PseudoId(src), PseudoId(2), int, Bits::new(32));
-            ps.phi_list = vec![(l3, PseudoId(12))];
+            *ps.phi_list_mut() = vec![(l3, PseudoId(12))];
             b.add_insn(ps);
             b.add_insn(Instruction::br(l3));
-            b.children = vec![l3];
+            b.children = (vec![l3]).into();
             f.add_block(b);
         }
         let mut b3 = BasicBlock::new(l3);
         let mut phi = Instruction::phi(PseudoId(12), int, Bits::new(32));
-        phi.phi_list = vec![(l1, PseudoId(10)), (l2, PseudoId(11))];
+        *phi.phi_list_mut() = vec![(l1, PseudoId(10)), (l2, PseudoId(11))];
         b3.add_insn(phi);
         b3.add_insn(Instruction::ret(Some(PseudoId(12))));
         f.add_block(b3);
@@ -380,7 +379,7 @@ mod tests {
         };
         f.blocks[0].insns[1].pos = Some(pos);
         f.blocks[0].insns[1].size = Bits::new(128);
-        let typ = f.blocks[0].insns[1].typ;
+        let typ = f.blocks[0].insns[1].typ();
 
         assert!(fold_target_to_setval(
             &mut f,
@@ -389,7 +388,13 @@ mod tests {
         ));
         let insn = &f.blocks[0].insns[1];
         assert_eq!(
-            (insn.op, insn.target, insn.typ, insn.size.get(), insn.pos),
+            (
+                insn.op,
+                insn.target(),
+                insn.typ(),
+                insn.size.get(),
+                insn.pos
+            ),
             (Opcode::SetVal, Some(PseudoId(2)), typ, 128, Some(pos))
         );
         assert!(insn.src.is_empty());
@@ -407,7 +412,7 @@ mod tests {
 
         let mut g = diamond();
         let arg = g.blocks[0].insns[1].src[0];
-        g.blocks[0].insns[1].target = Some(arg);
+        g.blocks[0].insns[1].set_target(Some(arg));
         assert!(
             !fold_target_to_setval(&mut g, (0, 1), ConstValue::Int(6)),
             "an argument is not a plain temporary"
@@ -454,10 +459,13 @@ mod tests {
         let mut f = diamond();
         assert!(retarget_terminator(&mut f, 0, BasicBlockId(1)));
         let term = f.blocks[0].insns.last().unwrap();
-        assert_eq!((term.op, term.bb_true), (Opcode::Br, Some(BasicBlockId(1))));
-        assert_eq!(f.blocks[0].children, vec![BasicBlockId(1)]);
+        assert_eq!(
+            (term.op, term.bb_true()),
+            (Opcode::Br, Some(BasicBlockId(1)))
+        );
+        assert_eq!(f.blocks[0].children.as_slice(), &[BasicBlockId(1)]);
         assert!(f.blocks[2].parents.is_empty());
-        assert_eq!(f.blocks[3].insns[0].phi_list.len(), 2);
+        assert_eq!(f.blocks[3].insns[0].phi_list().len(), 2);
         assert!(
             !retarget_terminator(&mut f, 0, BasicBlockId(1)),
             "already a br there"
@@ -506,7 +514,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
         let mut insn = Instruction::new(Opcode::Switch);
         insn.size = Bits::new(32);
-        insn.typ = Some(types.int_id);
+        insn.set_typ(Some(types.int_id));
         insn.extra_mut().switch_cases = vec![(5, 5, BasicBlockId(7))];
         insn.extra_mut().switch_default = Some(BasicBlockId(9));
         assert_eq!(switch_taken(&insn, 5), None);

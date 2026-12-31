@@ -127,7 +127,7 @@ fn check_function(func: &Function, types: &TypeTable, target: &Target, missing: 
         match insn.op {
             Opcode::Call => {
                 if let Some(msg) = insn
-                    .typ
+                    .typ()
                     .and_then(|t| return_error(&abi.classify_return(t, types), missing))
                 {
                     diag::error(pos, msg);
@@ -145,7 +145,7 @@ fn check_function(func: &Function, types: &TypeTable, target: &Target, missing: 
             }
             Opcode::VaArg => {
                 if insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| missing.sse && passes_in_sse(&abi.classify_param(t, types)))
                 {
                     diag::error(pos, "SSE register argument with SSE disabled");
@@ -153,7 +153,7 @@ fn check_function(func: &Function, types: &TypeTable, target: &Target, missing: 
                 }
             }
             _ => {
-                let lacking = [insn.typ, insn.src_typ]
+                let lacking = [insn.typ(), insn.src_typ()]
                     .into_iter()
                     .flatten()
                     .filter_map(|t| file_of(t, types))

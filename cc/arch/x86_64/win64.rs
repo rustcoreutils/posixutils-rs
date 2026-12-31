@@ -373,7 +373,7 @@ impl X86_64CodeGen {
     /// value, a `_Float16` -- and for the hidden return pointer, XMM0 for a
     /// `float`, a `double` or a whole `__int128`.
     pub(super) fn emit_win64_ret_value(&mut self, insn: &Instruction, types: &TypeTable) {
-        let (Some(&src), Some(typ)) = (insn.src.first(), insn.typ) else {
+        let (Some(&src), Some(typ)) = (insn.src.first(), insn.typ()) else {
             return;
         };
         if types.kind(typ) == TypeKind::Void {

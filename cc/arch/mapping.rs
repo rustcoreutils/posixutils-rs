@@ -80,7 +80,7 @@ impl<'a> MappingCtx<'a> {
     /// Record type/width metadata for newly emitted replacement instructions.
     fn record_insns(&mut self, insns: &[Instruction]) {
         for insn in insns {
-            if let (Some(t), Some(typ)) = (insn.target, insn.typ) {
+            if let (Some(t), Some(typ)) = (insn.target(), insn.typ()) {
                 self.pseudo_types.insert(t, (typ, insn.size));
             }
         }
@@ -100,7 +100,7 @@ fn collect_pseudo_types(func: &Function, types: &TypeTable) -> HashMap<PseudoId,
     }
     for bb in &func.blocks {
         for insn in &bb.insns {
-            if let (Some(t), Some(typ)) = (insn.target, insn.typ) {
+            if let (Some(t), Some(typ)) = (insn.target(), insn.typ()) {
                 if types.is_integer(typ) {
                     map.insert(t, (typ, insn.size));
                 }
@@ -233,9 +233,9 @@ fn legalize_step(
 ) -> MappedInsn {
     // 1. Libm opcodes not computed in place -> library call.
     let operand = if insn.op.is_conversion() {
-        insn.src_typ
+        insn.src_typ()
     } else {
-        insn.typ
+        insn.typ()
     };
     let fmt = operand.and_then(|t| ctx.types.fp_format(t));
     if let Some(fmt) = fmt.filter(|_| insn.op.is_libm()) {
@@ -377,7 +377,7 @@ pub(crate) fn int_suffix_for_longdouble(types: &TypeTable, int_type: TypeId) -> 
 /// The result type and width of the comparison `insn`, which a comparison
 /// expanded from it produces too.
 fn comparison_result_type(insn: &Instruction, types: &TypeTable) -> (TypeId, Bits) {
-    (insn.typ.unwrap_or(types.int_id), insn.size)
+    (insn.typ().unwrap_or(types.int_id), insn.size)
 }
 
 // Limbs helper over ir::build::Builder
@@ -525,8 +525,8 @@ impl<'a> Limbs<'a> {
         }
         let dst = self.b.func.create_reg_pseudo();
         let mut ext = Instruction::unop(op, dst, src, self.u64_typ, Bits::new(64));
-        ext.src_typ = src_typ;
-        ext.src_size = src_size;
+        ext.set_src_typ(src_typ);
+        ext.set_src_size(src_size);
         self.b.push(ext);
         dst
     }
@@ -546,12 +546,12 @@ pub(crate) fn build_binop_rtlib_call(
     types: &TypeTable,
     target: &Target,
 ) -> Instruction {
-    let ret_type = insn.typ.expect("binop must have type");
+    let ret_type = insn.typ().expect("binop must have type");
     let arg_types = vec![ret_type; insn.src.len()];
     let mut call = Instruction::call_with_abi(
-        insn.target,
+        insn.target(),
         func_name,
-        insn.src.clone(),
+        insn.src.to_vec(),
         arg_types,
         ret_type,
         CallingConv::C,
@@ -569,12 +569,12 @@ pub(crate) fn build_convert_rtlib_call(
     types: &TypeTable,
     target: &Target,
 ) -> Instruction {
-    let ret_type = insn.typ.expect("conversion must have type");
-    let src_type = insn.src_typ.expect("conversion must have src_typ");
+    let ret_type = insn.typ().expect("conversion must have type");
+    let src_type = insn.src_typ().expect("conversion must have src_typ");
     let mut call = Instruction::call_with_abi(
-        insn.target,
+        insn.target(),
         func_name,
-        insn.src.clone(),
+        insn.src.to_vec(),
         vec![src_type],
         ret_type,
         CallingConv::C,
@@ -594,7 +594,7 @@ pub(crate) fn build_f16_convert_call(
     types: &TypeTable,
     target: &Target,
 ) -> Instruction {
-    let target_pseudo = insn.target.expect("conversion must have target");
+    let target_pseudo = insn.target().expect("conversion must have target");
     let dst_size = types.value_bits(dst_type);
     let src_kind = types.kind(src_type);
     let dst_kind = types.kind(dst_type);
@@ -633,7 +633,7 @@ pub(crate) fn build_f16_convert_call(
     let mut call_insn = Instruction::call(
         Some(target_pseudo),
         func_name,
-        insn.src.clone(),
+        insn.src.to_vec(),
         vec![arg_type],
         dst_type,
         dst_size,
@@ -733,26 +733,26 @@ fn build_f16_truncate_call(
 // Int128 expansion helpers (pure SSA values, no implicit CPU flag pairs)
 
 fn expand_int128_bitwise(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let r_lo = l.bin(insn.op, a_lo, b_lo);
     let r_hi = l.bin(insn.op, a_hi, b_hi);
-    l.pair(result, r_lo, r_hi, insn.typ.unwrap());
+    l.pair(result, r_lo, r_hi, insn.typ().unwrap());
 }
 
 fn expand_int128_not(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (s_lo, s_hi) = l.halves(insn.src[0]);
     let r_lo = l.un(Opcode::Not, s_lo);
     let r_hi = l.un(Opcode::Not, s_hi);
-    l.pair(result, r_lo, r_hi, insn.typ.unwrap());
+    l.pair(result, r_lo, r_hi, insn.typ().unwrap());
 }
 
 /// Expand 128-bit Neg (`0 - s`) using an explicit value-based borrow:
 /// `r_lo = -s_lo`, `borrow = (s_lo != 0)`, `r_hi = -s_hi - borrow`.
 fn expand_int128_neg(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (s_lo, s_hi) = l.halves(insn.src[0]);
     let zero = l.const_u64(0);
     let r_lo = l.un(Opcode::Neg, s_lo);
@@ -760,13 +760,13 @@ fn expand_int128_neg(insn: &Instruction, l: &mut Limbs<'_>) {
     let borrow = l.zext_int_to_u64(borrow_i);
     let neg_hi = l.un(Opcode::Neg, s_hi);
     let r_hi = l.bin(Opcode::Sub, neg_hi, borrow);
-    l.pair(result, r_lo, r_hi, insn.typ.unwrap());
+    l.pair(result, r_lo, r_hi, insn.typ().unwrap());
 }
 
 /// Expand 128-bit Add using an explicit value-based carry:
 /// `r_lo = a_lo + b_lo`, `carry = (r_lo <u a_lo)`, `r_hi = (a_hi + b_hi) + carry`.
 fn expand_int128_add(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let r_lo = l.bin(Opcode::Add, a_lo, b_lo);
@@ -774,13 +774,13 @@ fn expand_int128_add(insn: &Instruction, l: &mut Limbs<'_>) {
     let carry = l.zext_int_to_u64(carry_i);
     let hi_sum = l.bin(Opcode::Add, a_hi, b_hi);
     let r_hi = l.bin(Opcode::Add, hi_sum, carry);
-    l.pair(result, r_lo, r_hi, insn.typ.unwrap());
+    l.pair(result, r_lo, r_hi, insn.typ().unwrap());
 }
 
 /// Expand 128-bit Sub using an explicit value-based borrow:
 /// `r_lo = a_lo - b_lo`, `borrow = (a_lo <u b_lo)`, `r_hi = (a_hi - b_hi) - borrow`.
 fn expand_int128_sub(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let r_lo = l.bin(Opcode::Sub, a_lo, b_lo);
@@ -788,12 +788,12 @@ fn expand_int128_sub(insn: &Instruction, l: &mut Limbs<'_>) {
     let borrow = l.zext_int_to_u64(borrow_i);
     let hi_diff = l.bin(Opcode::Sub, a_hi, b_hi);
     let r_hi = l.bin(Opcode::Sub, hi_diff, borrow);
-    l.pair(result, r_lo, r_hi, insn.typ.unwrap());
+    l.pair(result, r_lo, r_hi, insn.typ().unwrap());
 }
 
 /// Expand 128-bit Mul (cross-product decomposition).
 fn expand_int128_mul(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let low_result = l.bin(Opcode::Mul, a_lo, b_lo);
@@ -802,12 +802,12 @@ fn expand_int128_mul(insn: &Instruction, l: &mut Limbs<'_>) {
     let cross2 = l.bin(Opcode::Mul, a_hi, b_lo);
     let sum1 = l.bin(Opcode::Add, high_part, cross1);
     let final_hi = l.bin(Opcode::Add, sum1, cross2);
-    l.pair(result, low_result, final_hi, insn.typ.unwrap());
+    l.pair(result, low_result, final_hi, insn.typ().unwrap());
 }
 
 /// Expand 128-bit equality comparison (SetEq/SetNe).
 fn expand_int128_cmp_eq(insn: &Instruction, types: &TypeTable, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let xor_lo = l.bin(Opcode::Xor, a_lo, b_lo);
@@ -825,7 +825,7 @@ fn expand_int128_cmp_eq(insn: &Instruction, types: &TypeTable, l: &mut Limbs<'_>
 
 /// Expand 128-bit ordered comparison (SetLt..SetAe).
 fn expand_int128_cmp_ord(insn: &Instruction, types: &TypeTable, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
+    let result = insn.target().expect("int128 op must have target");
     let (a_lo, a_hi) = l.halves(insn.src[0]);
     let (b_lo, b_hi) = l.halves(insn.src[1]);
     let res_type = comparison_result_type(insn, types);
@@ -846,23 +846,23 @@ fn expand_int128_cmp_ord(insn: &Instruction, types: &TypeTable, l: &mut Limbs<'_
 }
 
 fn expand_int128_zext(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
-    let lo = l.extend_to_u64(Opcode::Zext, insn.src[0], insn.src_typ, insn.src_size);
+    let result = insn.target().expect("int128 op must have target");
+    let lo = l.extend_to_u64(Opcode::Zext, insn.src[0], insn.src_typ(), insn.src_size());
     let zero = l.const_u64(0);
-    l.pair(result, lo, zero, insn.typ.unwrap());
+    l.pair(result, lo, zero, insn.typ().unwrap());
 }
 
 fn expand_int128_sext(insn: &Instruction, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
-    let lo = l.extend_to_u64(Opcode::Sext, insn.src[0], insn.src_typ, insn.src_size);
+    let result = insn.target().expect("int128 op must have target");
+    let lo = l.extend_to_u64(Opcode::Sext, insn.src[0], insn.src_typ(), insn.src_size());
     let hi = l.shift_imm(Opcode::Asr, lo, 63);
-    l.pair(result, lo, hi, insn.typ.unwrap());
+    l.pair(result, lo, hi, insn.typ().unwrap());
 }
 
 /// Expand constant-count 128-bit `Shl`, `Lsr`, or `Asr` in one skeleton.
 fn expand_int128_const_shift(insn: &Instruction, n: u32, l: &mut Limbs<'_>) {
-    let result = insn.target.expect("int128 op must have target");
-    let int128_type = insn.typ.unwrap();
+    let result = insn.target().expect("int128 op must have target");
+    let int128_type = insn.typ().unwrap();
     let (lo, hi) = match (insn.op, n) {
         (_, 0) => l.halves(insn.src[0]),
         (Opcode::Shl, 1..=63) => {
@@ -927,8 +927,8 @@ fn expand_int128_var_shift(
     amt_type: Option<(TypeId, Bits)>,
     l: &mut Limbs<'_>,
 ) {
-    let result = insn.target.expect("int128 op must have target");
-    let int128_type = insn.typ.unwrap();
+    let result = insn.target().expect("int128 op must have target");
+    let int128_type = insn.typ().unwrap();
     let (s_lo, s_hi) = l.halves(insn.src[0]);
 
     let amt64 = match amt_type {
@@ -1003,7 +1003,7 @@ pub(crate) fn expand_float16_arith(
     let float_type = types.float_id;
     let float_size = types.value_bits(float_type);
     let pos = insn.pos;
-    let result = insn.target.expect("binop must have target");
+    let result = insn.target().expect("binop must have target");
     let left = insn.src[0];
     let right = insn.src[1];
     let mut insns = Vec::new();
@@ -1047,14 +1047,14 @@ pub(crate) fn map_int128_float16_convert(
     let types = ctx.types;
     let float_type = types.float_id;
     let float_size = types.value_bits(float_type);
-    let result = insn.target?;
+    let result = insn.target()?;
     match insn.op {
         Opcode::SCvtF | Opcode::UCvtF => {
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             if types.kind(dst_typ) != TypeKind::Float16 {
                 return None;
             }
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             if types.kind(src_typ) != TypeKind::Int128 {
                 return None;
             }
@@ -1062,8 +1062,8 @@ pub(crate) fn map_int128_float16_convert(
             let as_float = ctx.func.create_reg_pseudo();
 
             let mut widen = Instruction::unop(insn.op, as_float, src, float_type, float_size);
-            widen.src_typ = Some(src_typ);
-            widen.src_size = Bits::new(128);
+            widen.set_src_typ(Some(src_typ));
+            widen.set_src_size(Bits::new(128));
             widen.pos = insn.pos;
 
             let mut narrow = Instruction::unop(
@@ -1073,18 +1073,18 @@ pub(crate) fn map_int128_float16_convert(
                 dst_typ,
                 types.value_bits(dst_typ),
             );
-            narrow.src_typ = Some(float_type);
-            narrow.src_size = float_size;
+            narrow.set_src_typ(Some(float_type));
+            narrow.set_src_size(float_size);
             narrow.pos = insn.pos;
 
             Some(MappedInsn::Replace(vec![widen, narrow]))
         }
         Opcode::FCvtS | Opcode::FCvtU => {
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             if types.kind(dst_typ) != TypeKind::Int128 {
                 return None;
             }
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             if types.kind(src_typ) != TypeKind::Float16 {
                 return None;
             }
@@ -1092,8 +1092,8 @@ pub(crate) fn map_int128_float16_convert(
             let as_float = ctx.func.create_reg_pseudo();
 
             let mut widen = Instruction::unop(Opcode::FCvtF, as_float, src, float_type, float_size);
-            widen.src_typ = Some(src_typ);
-            widen.src_size = types.value_bits(src_typ);
+            widen.set_src_typ(Some(src_typ));
+            widen.set_src_size(types.value_bits(src_typ));
             widen.pos = insn.pos;
 
             let mut step = Instruction::unop(
@@ -1103,8 +1103,8 @@ pub(crate) fn map_int128_float16_convert(
                 dst_typ,
                 types.value_bits(dst_typ),
             );
-            step.src_typ = Some(float_type);
-            step.src_size = float_size;
+            step.set_src_typ(Some(float_type));
+            step.set_src_size(float_size);
             step.pos = insn.pos;
 
             Some(MappedInsn::Replace(vec![widen, step]))
@@ -1128,31 +1128,31 @@ pub(crate) fn expand_float16_int_convert(
     let float_size = types.value_bits(float_type);
     let pos = insn.pos;
     let src = insn.src[0];
-    let result = insn.target.expect("conversion must have target");
+    let result = insn.target().expect("conversion must have target");
     let mut insns = Vec::new();
 
     match insn.op {
         Opcode::FCvtS | Opcode::FCvtU => {
-            let dst_typ = insn.typ.expect("conversion must have type");
+            let dst_typ = insn.typ().expect("conversion must have type");
             let dst_size = types.value_bits(dst_typ);
 
             let as_float = func.create_reg_pseudo();
             insns.push(build_f16_extend_call(as_float, src, pos, types, target));
 
             let mut step = Instruction::unop(insn.op, result, as_float, dst_typ, dst_size);
-            step.src_typ = Some(float_type);
-            step.src_size = float_size;
+            step.set_src_typ(Some(float_type));
+            step.set_src_size(float_size);
             step.pos = pos;
             insns.push(step);
         }
         Opcode::SCvtF | Opcode::UCvtF => {
-            let src_typ = insn.src_typ.expect("conversion must have src_typ");
+            let src_typ = insn.src_typ().expect("conversion must have src_typ");
             let src_size = types.value_bits(src_typ);
 
             let as_float = func.create_reg_pseudo();
             let mut step = Instruction::unop(insn.op, as_float, src, float_type, float_size);
-            step.src_typ = Some(src_typ);
-            step.src_size = src_size;
+            step.set_src_typ(Some(src_typ));
+            step.set_src_size(src_size);
             step.pos = pos;
             insns.push(step);
 
@@ -1176,7 +1176,7 @@ pub(crate) fn expand_float16_neg(
     let float_type = types.float_id;
     let float_size = types.value_bits(float_type);
     let pos = insn.pos;
-    let result = insn.target.expect("unary must have target");
+    let result = insn.target().expect("unary must have target");
     let src = insn.src[0];
     let mut insns = Vec::new();
 
@@ -1208,7 +1208,7 @@ pub(crate) fn expand_float16_cmp(
     let float_type = types.float_id;
     let float_size = types.value_bits(float_type);
     let pos = insn.pos;
-    let result = insn.target.expect("cmp must have target");
+    let result = insn.target().expect("cmp must have target");
     let left = insn.src[0];
     let right = insn.src[1];
     let mut insns = Vec::new();
@@ -1239,7 +1239,7 @@ pub(crate) fn map_int128_divmod(
     if insn.size != Bits::new(128) {
         return None;
     }
-    let typ = insn.typ?;
+    let typ = insn.typ()?;
     if ctx.types.kind(typ) != TypeKind::Int128 {
         return None;
     }
@@ -1271,7 +1271,7 @@ pub(crate) fn map_int128_expand(
     let check_typ = if insn.op.is_comparison() {
         insn.operand_type()?
     } else {
-        insn.typ?
+        insn.typ()?
     };
     if types.kind(check_typ) != TypeKind::Int128 {
         return None;
@@ -1325,14 +1325,14 @@ pub(crate) fn map_int128_float_convert(
     let target = ctx.target;
     match insn.op {
         Opcode::SCvtF | Opcode::UCvtF => {
-            if insn.src_size != Bits::new(128) {
+            if insn.src_size() != Bits::new(128) {
                 return None;
             }
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             if types.kind(src_typ) != TypeKind::Int128 {
                 return None;
             }
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             let fmt = types.fp_format(dst_typ)?;
             let is_unsigned = insn.op == Opcode::UCvtF;
             let func_name: &'static str = match (is_unsigned, fmt) {
@@ -1353,11 +1353,11 @@ pub(crate) fn map_int128_float_convert(
             if insn.size != Bits::new(128) {
                 return None;
             }
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             if types.kind(dst_typ) != TypeKind::Int128 {
                 return None;
             }
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             let fmt = types.fp_format(src_typ)?;
             let is_unsigned = insn.op == Opcode::FCvtU;
             let func_name: &'static str = match (is_unsigned, fmt) {
@@ -1382,7 +1382,7 @@ pub(crate) fn map_int128_float_convert(
 fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedInsn> {
     match insn.op {
         Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
-            let typ = insn.typ?;
+            let typ = insn.typ()?;
             if !is_binary128(ctx.types, typ) {
                 return None;
             }
@@ -1398,7 +1398,7 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
         }
 
         Opcode::FNeg => {
-            let typ = insn.typ?;
+            let typ = insn.typ()?;
             if !is_binary128(ctx.types, typ) {
                 return None;
             }
@@ -1425,7 +1425,7 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
                 FloatCmp::Ne => ("__netf2", Opcode::SetNe),
             };
 
-            let result_pseudo = insn.target.expect("cmp must have target");
+            let result_pseudo = insn.target().expect("cmp must have target");
             let int_type = ctx.types.int_id;
             let int_size = ctx.types.value_bits(int_type);
             let ld_type = operand_typ;
@@ -1438,7 +1438,7 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
             let mut call = Instruction::call_with_abi(
                 Some(cmp_result),
                 name,
-                arg_vals,
+                arg_vals.to_vec(),
                 arg_types,
                 int_type,
                 CallingConv::C,
@@ -1459,8 +1459,8 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
         }
 
         Opcode::FCvtF => {
-            let dst_typ = insn.typ?;
-            let src_typ = insn.src_typ?;
+            let dst_typ = insn.typ()?;
+            let src_typ = insn.src_typ()?;
             let src_quad = is_binary128(ctx.types, src_typ);
             let dst_quad = is_binary128(ctx.types, dst_typ);
             if src_quad == dst_quad {
@@ -1484,11 +1484,11 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
         }
 
         Opcode::SCvtF | Opcode::UCvtF => {
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             if !is_binary128(ctx.types, dst_typ) {
                 return None;
             }
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             if ctx.types.kind(src_typ) == TypeKind::Int128 {
                 return None;
             }
@@ -1505,11 +1505,11 @@ fn map_binary128(insn: &Instruction, ctx: &mut MappingCtx<'_>) -> Option<MappedI
         }
 
         Opcode::FCvtS | Opcode::FCvtU => {
-            let src_typ = insn.src_typ?;
+            let src_typ = insn.src_typ()?;
             if !is_binary128(ctx.types, src_typ) {
                 return None;
             }
-            let dst_typ = insn.typ?;
+            let dst_typ = insn.typ()?;
             if ctx.types.kind(dst_typ) == TypeKind::Int128 {
                 return None;
             }
@@ -1638,9 +1638,9 @@ fn check_mapped_insn(
     // 2. Unlowered libm opcodes.
     if insn.op.is_libm() {
         let operand = if insn.op.is_conversion() {
-            insn.src_typ
+            insn.src_typ()
         } else {
-            insn.typ
+            insn.typ()
         };
         if let Some(fmt) = operand.and_then(|t| types.fp_format(t)) {
             if !mapper.computes_in_place(insn.op, fmt, features) {
@@ -1662,7 +1662,7 @@ fn check_mapped_insn(
         let ty = if insn.op.is_comparison() {
             insn.operand_type()
         } else {
-            insn.typ
+            insn.typ()
         };
         if ty.is_some_and(|t| types.kind(t) == TypeKind::Int128) {
             let native_128 = matches!(
@@ -1687,13 +1687,15 @@ fn check_mapped_insn(
     }
     if matches!(insn.op, Opcode::SCvtF | Opcode::UCvtF)
         && insn
-            .src_typ
+            .src_typ()
             .is_some_and(|t| types.kind(t) == TypeKind::Int128)
     {
         return Err(format!("unlowered int128->float {:?}", insn.op));
     }
     if matches!(insn.op, Opcode::FCvtS | Opcode::FCvtU)
-        && insn.typ.is_some_and(|t| types.kind(t) == TypeKind::Int128)
+        && insn
+            .typ()
+            .is_some_and(|t| types.kind(t) == TypeKind::Int128)
     {
         return Err(format!("unlowered float->int128 {:?}", insn.op));
     }
@@ -1702,20 +1704,20 @@ fn check_mapped_insn(
     let check_b128 = |t: Option<TypeId>| t.is_some_and(|id| is_binary128(types, id));
     match insn.op {
         Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FNeg
-            if check_b128(insn.typ) =>
+            if check_b128(insn.typ()) =>
         {
             return Err(format!("unlowered binary128 {:?}", insn.op));
         }
         op if op.is_float_comparison() && check_b128(insn.operand_type()) => {
             return Err(format!("unlowered binary128 comparison {op:?}"));
         }
-        Opcode::FCvtF if check_b128(insn.src_typ) != check_b128(insn.typ) => {
+        Opcode::FCvtF if check_b128(insn.src_typ()) != check_b128(insn.typ()) => {
             return Err("unlowered binary128 FCvtF".into());
         }
-        Opcode::SCvtF | Opcode::UCvtF if check_b128(insn.typ) => {
+        Opcode::SCvtF | Opcode::UCvtF if check_b128(insn.typ()) => {
             return Err(format!("unlowered int->binary128 {:?}", insn.op));
         }
-        Opcode::FCvtS | Opcode::FCvtU if check_b128(insn.src_typ) => {
+        Opcode::FCvtS | Opcode::FCvtU if check_b128(insn.src_typ()) => {
             return Err(format!("unlowered binary128->int {:?}", insn.op));
         }
         _ => {}
@@ -1730,21 +1732,22 @@ fn check_mapped_insn(
         let is_f16 = |t: Option<TypeId>| t.is_some_and(|id| types.kind(id) == TypeKind::Float16);
         match insn.op {
             Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FNeg
-                if is_f16(insn.typ) =>
+                if is_f16(insn.typ()) =>
             {
                 return Err(format!("unlowered software _Float16 {:?}", insn.op));
             }
             op if op.is_float_comparison() && is_f16(insn.operand_type()) => {
                 return Err(format!("unlowered software _Float16 comparison {op:?}"));
             }
-            Opcode::FCvtS | Opcode::FCvtU if is_f16(insn.src_typ) => {
+            Opcode::FCvtS | Opcode::FCvtU if is_f16(insn.src_typ()) => {
                 return Err(format!("unlowered software _Float16->int {:?}", insn.op));
             }
-            Opcode::SCvtF | Opcode::UCvtF if is_f16(insn.typ) => {
+            Opcode::SCvtF | Opcode::UCvtF if is_f16(insn.typ()) => {
                 return Err(format!("unlowered int->software _Float16 {:?}", insn.op));
             }
             Opcode::FCvtF
-                if target.arch == Arch::X86_64 && (is_f16(insn.src_typ) || is_f16(insn.typ)) =>
+                if target.arch == Arch::X86_64
+                    && (is_f16(insn.src_typ()) || is_f16(insn.typ())) =>
             {
                 return Err("unlowered x86-64 _Float16 FCvtF".into());
             }
@@ -1843,7 +1846,7 @@ pub(crate) mod test_helpers {
             types.long_id,
             Bits::new(64),
         );
-        sext.src_size = Bits::new(32);
+        sext.set_src_size(Bits::new(32));
         bb.add_insn(sext);
         let mut zext = Instruction::unop(
             Opcode::Zext,
@@ -1852,7 +1855,7 @@ pub(crate) mod test_helpers {
             types.ulong_id,
             Bits::new(64),
         );
-        zext.src_size = Bits::new(32);
+        zext.set_src_size(Bits::new(32));
         bb.add_insn(zext);
 
         bb.add_insn(Instruction::load(
@@ -1887,8 +1890,8 @@ pub(crate) mod test_helpers {
             .with_target(PseudoId(2))
             .with_src(PseudoId(0))
             .with_type_and_size(dst_type, dst_size);
-        insn.src_size = src_size;
-        insn.src_typ = Some(src_type);
+        insn.set_src_size(src_size);
+        insn.set_src_typ(Some(src_type));
         insn
     }
 
@@ -1963,20 +1966,20 @@ mod tests {
         let op = Opcode::RoundToInteger(crate::float::IntegerRounding::Round);
         let mut module = libm_module(&types, op, types.long_id, "lround");
         let insn = &mut module.functions[0].blocks[0].insns[1];
-        insn.src_typ = Some(types.double_id);
-        insn.src_size = Bits::new(64);
+        insn.set_src_typ(Some(types.double_id));
+        insn.set_src_size(Bits::new(64));
         run_mapping(&mut module, &types, &x86);
         let call = &module.functions[0].blocks[0].insns[1];
         assert_eq!(call.op, Opcode::Call);
         assert_eq!(call.extra().func_name.as_deref(), Some("lround"));
-        assert_eq!(call.typ, Some(types.long_id));
+        assert_eq!(call.typ(), Some(types.long_id));
         assert_eq!(call.extra().arg_types, vec![types.double_id]);
 
         let rint = Opcode::RoundToInteger(crate::float::IntegerRounding::Rint);
         let mut module = libm_module(&types, rint, types.long_id, "lrint");
         let insn = &mut module.functions[0].blocks[0].insns[1];
-        insn.src_typ = Some(types.double_id);
-        insn.src_size = Bits::new(64);
+        insn.set_src_typ(Some(types.double_id));
+        insn.set_src_size(Bits::new(64));
         run_mapping(&mut module, &types, &x86);
         assert_eq!(module.functions[0].blocks[0].insns[1].op, rint);
     }
@@ -2068,7 +2071,7 @@ mod tests {
         let call = &module.functions[0].blocks[0].insns[1];
         assert_eq!(call.op, Opcode::Call);
         assert_eq!(call.extra().func_name.as_deref(), Some("sqrtl"));
-        assert_eq!(call.target, Some(PseudoId(1)));
+        assert_eq!(call.target(), Some(PseudoId(1)));
         assert_eq!(call.src, vec![PseudoId(0)]);
         assert!(call.extra().abi_info.is_some());
 
@@ -2095,7 +2098,8 @@ mod tests {
         assert_eq!(module.functions[0].blocks[0].insns[1].op, floor);
 
         let mut module = libm_module(&types, Opcode::Fma, types.double_id, "fma");
-        module.functions[0].blocks[0].insns[1].src = vec![PseudoId(0), PseudoId(0), PseudoId(0)];
+        module.functions[0].blocks[0].insns[1].src =
+            (vec![PseudoId(0), PseudoId(0), PseudoId(0)]).into();
         run_mapping(&mut module, &types, &x86);
         let call = &module.functions[0].blocks[0].insns[1];
         assert_eq!(call.op, Opcode::Call);
@@ -2115,7 +2119,7 @@ mod tests {
             typ,
             types.value_bits(typ),
         );
-        cmp.src_typ = Some(typ);
+        cmp.set_src_typ(Some(typ));
         bb.add_insn(cmp);
         bb.add_insn(Instruction::ret(Some(PseudoId(2))));
         func.add_block(bb);
@@ -2141,7 +2145,7 @@ mod tests {
         assert_eq!(insns.len(), 4);
         assert_eq!(insns[1].extra().func_name.as_deref(), Some("__netf2"));
         assert_eq!(insns[2].op, Opcode::SetNe);
-        assert_eq!(insns[2].target, Some(PseudoId(2)));
+        assert_eq!(insns[2].target(), Some(PseudoId(2)));
         verify_mapped(&module, &types, &a64);
 
         let x86 = Target::new(Arch::X86_64, Os::Linux);
@@ -2267,7 +2271,7 @@ mod tests {
             block.insns[1].extra().func_name.as_deref(),
             Some("__divti3")
         );
-        assert_eq!(block.insns[1].target, Some(PseudoId(2)));
+        assert_eq!(block.insns[1].target(), Some(PseudoId(2)));
         assert_eq!(block.insns[1].src, vec![PseudoId(0), PseudoId(1)]);
         assert!(block.insns[1].extra().abi_info.is_some());
     }
@@ -2340,7 +2344,7 @@ mod tests {
             let func = &module.functions[0];
             let step = func.blocks[0].insns.iter().find(|i| i.op == op).unwrap();
             assert_eq!(
-                (step.src_typ, step.src_size),
+                (step.src_typ(), step.src_size()),
                 (Some(from), Bits::new(32)),
                 "{op:?}"
             );

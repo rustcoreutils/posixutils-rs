@@ -166,7 +166,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
         }
         let outer: Vec<BasicBlockId> = func
             .get_block(d.pred)
-            .map(|p| p.parents.clone())
+            .map(|p| p.parents.to_vec())
             .unwrap_or_default();
         for p in outer {
             if !dead.contains(&p) && queued.insert(p) {
@@ -197,32 +197,32 @@ fn select_address(f: &mut Function, p: BasicBlockId, t: &TypeTable) -> Option<()
     if term.op != Opcode::Cbr {
         return None;
     }
-    let (a, b) = (term.bb_true?, term.bb_false?);
+    let (a, b) = (term.bb_true()?, term.bb_false()?);
     let arm = |id| {
         let block = f.get_block(id)?;
         let [load, source, br] = block.insns.as_slice() else {
             return None;
         };
-        if block.parents != [p]
+        if block.parents.as_slice() != [p]
             || block.addr_taken
             || (load.op, source.op, br.op) != (Opcode::Load, Opcode::PhiSource, Opcode::Br)
             || load.is_volatile_access()
-            || source.src[0] != load.target?
+            || source.src[0] != load.target()?
             || !matches!(f.get_pseudo(load.src[0])?.kind, super::PseudoKind::Arg(_))
         {
             return None;
         }
-        Some((br.bb_true?, load, source.target?))
+        Some((br.bb_true()?, load, source.target()?))
     };
     let (join, x, sx) = arm(a)?;
     let (other, y, sy) = arm(b)?;
     if join != other
         || join == p
         || a == b
-        || x.typ != y.typ
+        || x.typ() != y.typ()
         || x.size != y.size
-        || x.offset != y.offset
-        || !t.is_integer(x.typ?)
+        || x.offset() != y.offset()
+        || !t.is_integer(x.typ()?)
     {
         return None;
     }
@@ -231,30 +231,30 @@ fn select_address(f: &mut Function, p: BasicBlockId, t: &TypeTable) -> Option<()
     if block.parents.len() != 2
         || block.addr_taken
         || phi.op != Opcode::Phi
-        || !phi.phi_list.contains(&(a, sx))
-        || !phi.phi_list.contains(&(b, sy))
+        || !phi.phi_list().contains(&(a, sx))
+        || !phi.phi_list().contains(&(b, sy))
         || block.insns[1..].iter().any(|i| i.op == Opcode::Phi)
     {
         return None;
     }
     let mut read = x.clone();
-    read.target = phi.target;
+    read.set_target(phi.target());
     let addr = f.create_reg_pseudo();
     read.src[0] = addr;
     for id in [a, b] {
         let [load, source, ..] = f.get_block_mut(id)?.insns.as_mut_slice() else {
             unreachable!()
         };
-        source.phi_list = vec![(join, addr)];
+        *source.phi_list_mut() = vec![(join, addr)];
         source.src[0] = load.src[0];
-        source.typ = Some(t.void_ptr_id);
+        source.set_typ(Some(t.void_ptr_id));
         source.size = Bits::new(64);
         load.kill();
     }
     let join = &mut f.get_block_mut(join)?.insns;
-    join[0].typ = Some(t.void_ptr_id);
+    join[0].set_typ(Some(t.void_ptr_id));
     join[0].size = Bits::new(64);
-    join[0].target = Some(addr);
+    join[0].set_target(Some(addr));
     join.insert(1, read);
     Some(())
 }
@@ -290,11 +290,11 @@ fn check_arm(
     let Some(a) = func.get_block(arm) else {
         return false;
     };
-    if a.parents != [pred] || a.addr_taken || a.has_mid_block_edge() {
+    if a.parents.as_slice() != [pred] || a.addr_taken || a.has_mid_block_edge() {
         return false;
     }
     match a.insns.last() {
-        Some(last) if last.op == Opcode::Br && last.bb_true == Some(merge) => {}
+        Some(last) if last.op == Opcode::Br && last.bb_true() == Some(merge) => {}
         _ => return false,
     }
     for i in &a.insns[..a.insns.len() - 1] {
@@ -324,7 +324,7 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
     if term.op != Opcode::Cbr {
         return None;
     }
-    let (t, f) = (term.bb_true?, term.bb_false?);
+    let (t, f) = (term.bb_true()?, term.bb_false()?);
     let cond = *term.src.first()?;
     if t == f {
         return None;
@@ -376,9 +376,9 @@ fn recognize(func: &Function, pred: BasicBlockId, known: &Speculation) -> Option
     let f_block = func.get_block(f)?;
     let merge = match (t_block.insns.last(), f_block.insns.last()) {
         (Some(lt), Some(lf))
-            if lt.op == Opcode::Br && lf.op == Opcode::Br && lt.bb_true == lf.bb_true =>
+            if lt.op == Opcode::Br && lf.op == Opcode::Br && lt.bb_true() == lf.bb_true() =>
         {
-            lt.bb_true?
+            lt.bb_true()?
         }
         _ => return None,
     };
@@ -414,7 +414,7 @@ fn phi_source_value(func: &Function, bb: BasicBlockId, psrc: PseudoId) -> Option
     func.get_block(bb)?
         .insns
         .iter()
-        .find(|i| i.op == Opcode::PhiSource && i.target == Some(psrc))
+        .find(|i| i.op == Opcode::PhiSource && i.target() == Some(psrc))
         .and_then(|i| i.src.first().copied())
 }
 
@@ -436,7 +436,7 @@ fn merge_selects(
         if insn.op != Opcode::Phi {
             continue;
         }
-        let typ = insn.typ?;
+        let typ = insn.typ()?;
         if insn.size > Bits::new(64)
             || !types.is_scalar(typ)
             || types.is_complex(typ)
@@ -445,7 +445,7 @@ fn merge_selects(
             return None;
         }
         let from = |b: BasicBlockId| -> Option<PseudoId> {
-            insn.phi_list
+            insn.phi_list()
                 .iter()
                 .find(|(pb, _)| *pb == b)
                 .and_then(|(_, ps)| phi_source_value(func, b, *ps))
@@ -504,7 +504,7 @@ fn collapse(func: &mut Function, d: &Diamond, known: &mut Speculation) {
     // Replace each phi with the select it turned out to be.
     for &(i, v_true, v_false) in &d.selects {
         let insn = &mut func.blocks[merge_idx].insns[i];
-        let (target, typ, size) = (insn.target, insn.typ, insn.size);
+        let (target, typ, size) = (insn.target(), insn.typ(), insn.size);
         *insn = Instruction::select(
             target.expect("a phi defines a value"),
             d.cond,
@@ -564,26 +564,26 @@ mod tests {
         let mut b0 = BasicBlock::new(pred);
         b0.add_insn(Instruction::new(Opcode::Entry));
         let mut ps0 = Instruction::phi_source(PseudoId(3), PseudoId(1), int, Bits::new(32));
-        ps0.phi_list = vec![(merge, PseudoId(5))];
+        *ps0.phi_list_mut() = vec![(merge, PseudoId(5))];
         b0.add_insn(ps0);
         b0.add_insn(Instruction::cbr(PseudoId(0), arm, merge));
-        b0.children = vec![arm, merge];
+        b0.children = (vec![arm, merge]).into();
 
         let mut b1 = BasicBlock::new(arm);
         b1.add_insn(arm_body);
         let mut ps1 = Instruction::phi_source(PseudoId(4), PseudoId(2), int, Bits::new(32));
-        ps1.phi_list = vec![(merge, PseudoId(5))];
+        *ps1.phi_list_mut() = vec![(merge, PseudoId(5))];
         b1.add_insn(ps1);
         b1.add_insn(Instruction::br(merge));
-        b1.parents = vec![pred];
-        b1.children = vec![merge];
+        b1.parents = (vec![pred]).into();
+        b1.children = (vec![merge]).into();
 
         let mut b2 = BasicBlock::new(merge);
         let mut phi = Instruction::phi(PseudoId(5), int, Bits::new(32));
-        phi.phi_list = vec![(pred, PseudoId(3)), (arm, PseudoId(4))];
+        *phi.phi_list_mut() = vec![(pred, PseudoId(3)), (arm, PseudoId(4))];
         b2.add_insn(phi);
         b2.add_insn(Instruction::ret(Some(PseudoId(5))));
-        b2.parents = vec![pred, arm];
+        b2.parents = (vec![pred, arm]).into();
 
         for bb in [b0, b1, b2] {
             func.add_block(bb);
@@ -616,12 +616,12 @@ mod tests {
             merge.insns[0].src,
             vec![PseudoId(0), PseudoId(2), PseudoId(1)]
         );
-        assert_eq!(merge.parents, vec![BasicBlockId(0)]);
+        assert_eq!(merge.parents.as_slice(), &[BasicBlockId(0)]);
         let pred = func.get_block(BasicBlockId(0)).expect("pred survives");
-        assert_eq!(pred.children, vec![BasicBlockId(2)]);
+        assert_eq!(pred.children.as_slice(), &[BasicBlockId(2)]);
         assert_eq!(pred.insns.last().unwrap().op, Opcode::Br);
         assert_eq!(
-            pred.insns.last().unwrap().bb_false,
+            pred.insns.last().unwrap().bb_false(),
             None,
             "a folded branch must not keep a stale target"
         );
@@ -667,7 +667,7 @@ mod tests {
                 types.double_id,
                 Bits::new(64),
             );
-            arm.src_typ = Some(types.double_id);
+            arm.set_src_typ(Some(types.double_id));
             let mut func = diamond(arm);
             assert!(!run(&mut func), "{op:?} must not be speculated");
         }
@@ -701,8 +701,8 @@ mod tests {
             (Opcode::SCvtF, types.long_id, types.double_id),
         ] {
             let mut arm = Instruction::unop(op, PseudoId(2), PseudoId(0), to, types.value_bits(to));
-            arm.src_typ = Some(from);
-            arm.src_size = Bits::new(64);
+            arm.set_src_typ(Some(from));
+            arm.set_src_size(Bits::new(64));
             assert!(arm.may_raise_fp_exception(&types), "{op:?}");
             let mut func = diamond(arm);
             assert!(!run(&mut func), "{op:?} must not be speculated");
@@ -857,7 +857,7 @@ mod tests {
         let outside = BasicBlockId(9);
         let mut bb = BasicBlock::new(outside);
         bb.add_insn(Instruction::br(BasicBlockId(2)));
-        bb.children = vec![BasicBlockId(2)];
+        bb.children = (vec![BasicBlockId(2)]).into();
         func.add_block(bb);
         func.get_block_mut(BasicBlockId(2))
             .unwrap()
@@ -885,12 +885,12 @@ mod tests {
             func.add_pseudo(Pseudo::reg(PseudoId(id), id));
         }
         let mut ps = Instruction::phi_source(PseudoId(8), PseudoId(0), int, Bits::new(32));
-        ps.phi_list = vec![(merge, PseudoId(6))];
+        *ps.phi_list_mut() = vec![(merge, PseudoId(6))];
         func.get_block_mut(arm)
             .unwrap()
             .insert_before_terminator(ps);
         let mut phi = Instruction::phi(PseudoId(6), int, Bits::new(32));
-        phi.phi_list = vec![(pred, PseudoId(7)), (arm, PseudoId(8))];
+        *phi.phi_list_mut() = vec![(pred, PseudoId(7)), (arm, PseudoId(8))];
         func.get_block_mut(merge).unwrap().insns.insert(1, phi);
 
         assert!(!run(&mut func), "the diamond must not be collapsed");
@@ -919,17 +919,17 @@ mod tests {
             func.add_pseudo(Pseudo::reg(PseudoId(id), id));
         }
         let mut ps_pred = Instruction::phi_source(PseudoId(7), PseudoId(0), int, Bits::new(32));
-        ps_pred.phi_list = vec![(merge, PseudoId(6))];
+        *ps_pred.phi_list_mut() = vec![(merge, PseudoId(6))];
         func.get_block_mut(pred)
             .unwrap()
             .insert_before_terminator(ps_pred);
         let mut ps_arm = Instruction::phi_source(PseudoId(8), PseudoId(1), int, Bits::new(32));
-        ps_arm.phi_list = vec![(merge, PseudoId(6))];
+        *ps_arm.phi_list_mut() = vec![(merge, PseudoId(6))];
         func.get_block_mut(arm)
             .unwrap()
             .insert_before_terminator(ps_arm);
         let mut phi = Instruction::phi(PseudoId(6), int, Bits::new(32));
-        phi.phi_list = vec![(pred, PseudoId(7)), (arm, PseudoId(8))];
+        *phi.phi_list_mut() = vec![(pred, PseudoId(7)), (arm, PseudoId(8))];
         func.get_block_mut(merge).unwrap().insns.insert(1, phi);
 
         assert!(run(&mut func));
@@ -1035,7 +1035,7 @@ mod tests {
             Bits::new(32),
         ));
         let mut ps1 = Instruction::phi_source(PseudoId(6), PseudoId(4), int, Bits::new(32));
-        ps1.phi_list = vec![(BasicBlockId(3), PseudoId(8))];
+        *ps1.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(8))];
         b1.add_insn(ps1);
         b1.add_insn(Instruction::br(BasicBlockId(3)));
 
@@ -1049,13 +1049,13 @@ mod tests {
             Bits::new(32),
         ));
         let mut ps2 = Instruction::phi_source(PseudoId(7), PseudoId(5), int, Bits::new(32));
-        ps2.phi_list = vec![(BasicBlockId(3), PseudoId(8))];
+        *ps2.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(8))];
         b2.add_insn(ps2);
         b2.add_insn(Instruction::br(BasicBlockId(3)));
 
         let mut b3 = BasicBlock::new(BasicBlockId(3));
         let mut phi = Instruction::phi(PseudoId(8), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(6)),
             (BasicBlockId(2), PseudoId(7)),
         ];
@@ -1109,19 +1109,19 @@ mod tests {
 
         let mut b1 = BasicBlock::new(BasicBlockId(1));
         let mut ps1 = Instruction::phi_source(PseudoId(3), PseudoId(1), i128t, Bits::new(128));
-        ps1.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        *ps1.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(5))];
         b1.add_insn(ps1);
         b1.add_insn(Instruction::br(BasicBlockId(3)));
 
         let mut b2 = BasicBlock::new(BasicBlockId(2));
         let mut ps2 = Instruction::phi_source(PseudoId(4), PseudoId(2), i128t, Bits::new(128));
-        ps2.phi_list = vec![(BasicBlockId(3), PseudoId(5))];
+        *ps2.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(5))];
         b2.add_insn(ps2);
         b2.add_insn(Instruction::br(BasicBlockId(3)));
 
         let mut b3 = BasicBlock::new(BasicBlockId(3));
         let mut phi = Instruction::phi(PseudoId(5), i128t, Bits::new(128));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(3)),
             (BasicBlockId(2), PseudoId(4)),
         ];

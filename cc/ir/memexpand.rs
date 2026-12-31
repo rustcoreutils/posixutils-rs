@@ -61,7 +61,7 @@ pub(crate) fn bypass_copies(f: &mut Function, t: &TypeTable) -> bool {
         let code = &mut block.insns;
         for i in 1..code.len() {
             let copy = &code[i];
-            if copy.op != Opcode::Memcpy || copy.target.is_some_and(|v| refs[&v] != 1) {
+            if copy.op != Opcode::Memcpy || copy.target().is_some_and(|v| refs[&v] != 1) {
                 continue;
             }
             let &[dst, src, n] = copy.src.as_slice() else {
@@ -73,7 +73,7 @@ pub(crate) fn bypass_copies(f: &mut Function, t: &TypeTable) -> bool {
             } else {
                 def
             };
-            if def.op != Opcode::SymAddr || def.target != Some(dst) {
+            if def.op != Opcode::SymAddr || def.target() != Some(dst) {
                 continue;
             }
             let sym = def.src[0];
@@ -91,12 +91,12 @@ pub(crate) fn bypass_copies(f: &mut Function, t: &TypeTable) -> bool {
                 let insn = &code[j];
                 match insn.op {
                     Opcode::SymAddr if j == i + 1 && insn.src[0] == sym => {
-                        address = insn.target.unwrap();
+                        address = insn.target().unwrap();
                     }
                     Opcode::Sext | Opcode::Zext | Opcode::Shl | Opcode::SetVal => {}
                     Opcode::Add if first.is_none() && insn.src[0] == address => {
                         first = Some(j);
-                        address = insn.target.unwrap();
+                        address = insn.target().unwrap();
                     }
                     Opcode::Load
                         if insn.src[0] == address
@@ -139,7 +139,7 @@ pub(crate) fn pack(f: &mut Function, t: &TypeTable) {
             i += 1;
             let byte = |s: &Instruction| -> Option<u8> {
                 if s.op != Opcode::Store
-                    || s.offset != 0
+                    || s.offset() != 0
                     || s.size.get() != 8
                     || s.is_volatile_access()
                 {
@@ -156,7 +156,7 @@ pub(crate) fn pack(f: &mut Function, t: &TypeTable) {
                 let Some(v) = byte(s) else { break };
                 if a.op != Opcode::Add
                     || a.size.get() != 64
-                    || a.target != Some(s.src[0])
+                    || a.target() != Some(s.src[0])
                     || a.src[0] != base
                     || f.const_val(a.src[1]) != Some(n as i128)
                 {
@@ -445,8 +445,8 @@ impl Expander<'_> {
             }
         }
         // Each returns its destination.
-        if let Some(target) = self.model.target {
-            let typ = self.model.typ.unwrap_or(self.b.types.void_ptr_id);
+        if let Some(target) = self.model.target() {
+            let typ = self.model.typ().unwrap_or(self.b.types.void_ptr_id);
             self.b.copy_into(target, dest, typ);
         }
     }
@@ -580,10 +580,10 @@ mod tests {
                 assert_eq!(
                     (
                         load.op,
-                        load.target,
+                        load.target(),
                         &load.src[..],
-                        load.offset,
-                        load.typ,
+                        load.offset(),
+                        load.typ(),
                         load.size
                     ),
                     (Opcode::Load, Some(v), &[src][..], *at, typ, bits),
@@ -593,8 +593,8 @@ mod tests {
                     (
                         store.op,
                         &store.src[..],
-                        store.offset,
-                        store.typ,
+                        store.offset(),
+                        store.typ(),
                         store.size
                     ),
                     (Opcode::Store, &[dst, v][..], 1000 + at, typ, bits),
@@ -607,7 +607,7 @@ mod tests {
             chunk_copy(src, dst, 0, ByteSize::new(n), width_type, || PseudoId(0))
                 .iter()
                 .step_by(2)
-                .map(|i| (i.offset, i.size.bytes_exact()))
+                .map(|i| (i.offset(), i.size.bytes_exact()))
                 .collect::<Vec<_>>()
         };
         assert!(widths(0).is_empty());
@@ -711,7 +711,7 @@ mod tests {
             .insns
             .iter()
             .filter(|i| i.op == Opcode::Store)
-            .map(|i| (i.offset, i.size.get()))
+            .map(|i| (i.offset(), i.size.get()))
             .collect();
         assert_eq!(widths, vec![(0, 64), (8, 64), (16, 32), (20, 16), (22, 8)]);
         // Each store is of the load just before it, from the source.
@@ -724,14 +724,17 @@ mod tests {
             let l = &insns[i - 1];
             assert_eq!(l.op, Opcode::Load);
             assert_eq!(
-                (l.src[0], l.offset, l.size),
-                (PseudoId(1), s.offset, s.size)
+                (l.src[0], l.offset(), l.size),
+                (PseudoId(1), s.offset(), s.size)
             );
-            assert_eq!((s.src[0], s.src[1]), (PseudoId(0), l.target.unwrap()));
+            assert_eq!((s.src[0], s.src[1]), (PseudoId(0), l.target().unwrap()));
         }
         // The result is the destination.
         let ret = insns.iter().find(|i| i.op == Opcode::Ret).unwrap();
-        let def = insns.iter().find(|i| i.target == Some(ret.src[0])).unwrap();
+        let def = insns
+            .iter()
+            .find(|i| i.target() == Some(ret.src[0]))
+            .unwrap();
         assert_eq!((def.op, def.src[0]), (Opcode::Copy, PseudoId(0)));
     }
 

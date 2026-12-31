@@ -50,7 +50,7 @@ impl X86_64CodeGen {
     /// Emit atomic store
     /// On x86-64, aligned stores are atomic. For SeqCst, use XCHG for full barrier.
     pub(super) fn emit_atomic_store(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = insn.target.expect("atomic store needs target");
+        let target = insn.target().expect("atomic store needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -79,7 +79,7 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn emit_atomic_swap(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = insn.target.expect("atomic swap needs target");
+        let target = insn.target().expect("atomic swap needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -114,7 +114,7 @@ impl X86_64CodeGen {
 
     /// Emit atomic compare-and-swap
     pub(super) fn emit_atomic_cas(&mut self, insn: &Instruction, _types: &TypeTable) {
-        let target = insn.target.expect("atomic cas needs target");
+        let target = insn.target().expect("atomic cas needs target");
         let addr = insn.src[0];
         let expected_ptr = insn.src[1];
         let desired = insn.src[2];
@@ -200,7 +200,7 @@ impl X86_64CodeGen {
             return;
         }
 
-        let is_unsigned = insn.typ.is_some_and(|t| types.is_unsigned(t));
+        let is_unsigned = insn.typ().is_some_and(|t| types.is_unsigned(t));
         if is_unsigned {
             self.push_lir(X86Inst::Movzx {
                 src_size,
@@ -219,7 +219,7 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn emit_atomic_fetch_add(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = insn.target.expect("atomic fetch_add needs target");
+        let target = insn.target().expect("atomic fetch_add needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -254,7 +254,7 @@ impl X86_64CodeGen {
 
     /// Emit atomic fetch-and-subtract
     pub(super) fn emit_atomic_fetch_sub(&mut self, insn: &Instruction, types: &TypeTable) {
-        let target = insn.target.expect("atomic fetch_sub needs target");
+        let target = insn.target().expect("atomic fetch_sub needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -306,7 +306,7 @@ impl X86_64CodeGen {
     /// Helper for atomic fetch bitwise operations (AND, OR, XOR)
     /// Uses CMPXCHG loop since x86 doesn't have LOCK AND/OR/XOR that return old value
     fn emit_atomic_fetch_bitop(&mut self, insn: &Instruction, op: AtomicBitOp, types: &TypeTable) {
-        let target = insn.target.expect("atomic fetch needs target");
+        let target = insn.target().expect("atomic fetch needs target");
         let addr = insn.src[0];
         let value = insn.src[1];
         let width = insn.atomic_width();
@@ -393,7 +393,7 @@ impl X86_64CodeGen {
     }
 
     pub(super) fn emit_fence(&mut self, insn: &Instruction) {
-        let target = insn.target.expect("fence needs target");
+        let target = insn.target().expect("fence needs target");
 
         // An acquire, release or acq-rel fence needs no instruction: x86
         // already keeps loads and stores in every order but store-then-load.

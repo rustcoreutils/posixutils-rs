@@ -451,7 +451,7 @@ mod tests {
         let mut func = Function::new("test", types.void_id);
 
         let mut entry = BasicBlock::new(BasicBlockId(0));
-        entry.children = vec![BasicBlockId(1), BasicBlockId(2)];
+        entry.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         entry.add_insn(Instruction::new(Opcode::Entry));
         entry.add_insn(Instruction::cbr(
             crate::ir::PseudoId(0),
@@ -460,22 +460,22 @@ mod tests {
         ));
 
         let mut bb1 = BasicBlock::new(BasicBlockId(1));
-        bb1.parents = vec![BasicBlockId(0)];
-        bb1.children = vec![BasicBlockId(3)];
+        bb1.parents = (vec![BasicBlockId(0)]).into();
+        bb1.children = (vec![BasicBlockId(3)]).into();
         bb1.add_insn(Instruction::br(BasicBlockId(3)));
 
         let mut bb2 = BasicBlock::new(BasicBlockId(2));
-        bb2.parents = vec![BasicBlockId(0)];
-        bb2.children = vec![BasicBlockId(3)];
+        bb2.parents = (vec![BasicBlockId(0)]).into();
+        bb2.children = (vec![BasicBlockId(3)]).into();
         bb2.add_insn(Instruction::br(BasicBlockId(3)));
 
         let mut merge = BasicBlock::new(BasicBlockId(3));
-        merge.parents = vec![BasicBlockId(1), BasicBlockId(2)];
-        merge.children = vec![BasicBlockId(4)];
+        merge.parents = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
+        merge.children = (vec![BasicBlockId(4)]).into();
         merge.add_insn(Instruction::br(BasicBlockId(4)));
 
         let mut exit = BasicBlock::new(BasicBlockId(4));
-        exit.parents = vec![BasicBlockId(3)];
+        exit.parents = (vec![BasicBlockId(3)]).into();
         exit.add_insn(Instruction::ret(None));
 
         func.entry = BasicBlockId(0);
@@ -977,8 +977,8 @@ mod tests {
 
         // Re-route the exit so entry reaches it directly: exit's immediate
         // dominator is now the entry, not the merge.
-        func.get_block_mut(BasicBlockId(0)).unwrap().children = vec![BasicBlockId(4)];
-        func.get_block_mut(BasicBlockId(4)).unwrap().parents = vec![BasicBlockId(0)];
+        func.get_block_mut(BasicBlockId(0)).unwrap().children = (vec![BasicBlockId(4)]).into();
+        func.get_block_mut(BasicBlockId(4)).unwrap().parents = (vec![BasicBlockId(0)]).into();
 
         let after = domtree_build(&func);
         assert_eq!(after.idom(BasicBlockId(4)), Some(BasicBlockId(0)));

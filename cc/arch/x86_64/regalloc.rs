@@ -583,7 +583,7 @@ pub fn get_constraint_info(
     clobbers.dedup();
 
     let mut involved = Vec::new();
-    if let Some(t) = insn.target {
+    if let Some(t) = insn.target() {
         involved.push(t);
     }
     // An instruction's own sources are normally exempt from its clobber set,
@@ -1595,12 +1595,12 @@ impl RegAlloc {
             for insn in &block.insns {
                 // Check if this instruction operates on long double
                 let is_longdouble = insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| types.kind(t) == crate::types::TypeKind::LongDouble);
 
                 if is_longdouble {
                     // Mark target as long double
-                    if let Some(target) = insn.target {
+                    if let Some(target) = insn.target() {
                         self.ld_pseudos.insert(target);
                     }
                     // Mark sources as long double for Load/Store/Copy
@@ -1684,11 +1684,11 @@ impl RegAlloc {
                 // A 16-byte vector operation's operands and result are its
                 // carrier's whole XMM register, as a binary128's are.
                 let is_quad = insn
-                    .typ
+                    .typ()
                     .is_some_and(|t| types.kind(t) == crate::types::TypeKind::Float128)
                     || (matches!(insn.op, Opcode::Simd(_)) && insn.size > Bits::new(64));
                 if is_quad {
-                    if let Some(target) = insn.target {
+                    if let Some(target) = insn.target() {
                         self.quad_pseudos.insert(target);
                     }
                     for &src in &insn.src {
@@ -1726,7 +1726,7 @@ impl RegAlloc {
             for block in &func.blocks {
                 for insn in &block.insns {
                     if insn.op == Opcode::Copy {
-                        if let (Some(target), Some(&src)) = (insn.target, insn.src.first()) {
+                        if let (Some(target), Some(&src)) = (insn.target(), insn.src.first()) {
                             if self.int128_pseudos.contains(&src)
                                 && !self.int128_pseudos.contains(&target)
                             {

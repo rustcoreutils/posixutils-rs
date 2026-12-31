@@ -46,7 +46,7 @@ impl<'a> Linearizer<'a> {
     /// accesses in the target's order and byte swaps. Hands back any other
     /// instruction, untouched, for the caller to emit.
     pub(crate) fn reverse_order_access(&mut self, mut insn: Instruction) -> Option<Instruction> {
-        let typ = match insn.typ {
+        let typ = match insn.typ() {
             Some(t) if matches!(insn.op, Opcode::Load | Opcode::Store) => t,
             _ => return Some(insn),
         };
@@ -55,18 +55,18 @@ impl<'a> Linearizer<'a> {
         }
         if self.types.byte_size(typ) <= ByteSize::new(1) {
             // One byte has no order: the access is the target's own.
-            insn.typ = Some(self.native_scalar_type(typ));
+            insn.set_typ(Some(self.native_scalar_type(typ)));
             return Some(insn);
         }
         let addr = insn.src[0];
         match insn.op {
             Opcode::Load => {
-                let target = insn.target.expect("a load defines its target");
-                self.emit_reversed_load(target, addr, insn.offset, typ, insn.access());
+                let target = insn.target().expect("a load defines its target");
+                self.emit_reversed_load(target, addr, insn.offset(), typ, insn.access());
             }
             _ => {
                 let value = insn.src[1];
-                self.emit_reversed_store(value, addr, insn.offset, typ, insn.access());
+                self.emit_reversed_store(value, addr, insn.offset(), typ, insn.access());
             }
         }
         None

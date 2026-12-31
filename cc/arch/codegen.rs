@@ -2430,9 +2430,9 @@ impl SelectOperands {
             cond,
             then_val,
             else_val,
-            target: insn.target?,
+            target: insn.target()?,
             width: insn
-                .typ
+                .typ()
                 .map_or(insn.size, |t| types.value_bits(t))
                 .max(Bits::new(32)),
         })
@@ -2460,7 +2460,7 @@ impl ValueWidths {
                 .filter_map(|(p, t)| Some((p, types.checked_value_bits(t)?)))
                 .collect();
         for insn in func.blocks.iter().flat_map(|b| &b.insns) {
-            if let Some(t) = insn.target.filter(|_| insn.size > Bits::ZERO) {
+            if let Some(t) = insn.target().filter(|_| insn.size > Bits::ZERO) {
                 widths.insert(t, insn.size);
             }
         }
@@ -2546,7 +2546,7 @@ pub fn verbose_annotation(insn: &Instruction, pseudos: &PseudoTable) -> Option<S
     };
 
     let mut parts: Vec<String> = Vec::new();
-    if let Some(t) = insn.target.and_then(name_of) {
+    if let Some(t) = insn.target().and_then(name_of) {
         parts.push(t.to_string());
     }
     let srcs: Vec<&str> = insn.src.iter().filter_map(|s| name_of(*s)).collect();
@@ -2661,11 +2661,11 @@ pub(crate) fn div_rem(insns: &[Instruction], t: &TypeTable) -> Option<[PseudoId;
         || q.op_width(t) != q.size
         || r.op_width(t) != q.size
         || q.src != r.src
-        || q.src.contains(&q.target?)
+        || q.src.contains(&q.target()?)
     {
         return None;
     }
-    Some([q.src[0], q.src[1], q.target?, r.target?])
+    Some([q.src[0], q.src[1], q.target()?, r.target()?])
 }
 
 /// Match a single-use scaled pointer addition immediately consumed
@@ -2681,22 +2681,22 @@ pub(crate) fn indexed_load(
         || a.size != s.size
         || !matches!(l.size.get(), 32 | 64)
         || l.is_volatile_access()
-        || l.offset != 0
-        || !types.is_integer(l.typ?)
-        || !single.contains(&s.target?)
-        || !single.contains(&a.target?)
-        || l.src[0] != a.target?
+        || l.offset() != 0
+        || !types.is_integer(l.typ()?)
+        || !single.contains(&s.target()?)
+        || !single.contains(&a.target()?)
+        || l.src[0] != a.target()?
     {
         return None;
     }
-    let base = if a.src[1] == s.target? {
+    let base = if a.src[1] == s.target()? {
         a.src[0]
-    } else if a.src[0] == s.target? {
+    } else if a.src[0] == s.target()? {
         a.src[1]
     } else {
         return None;
     };
-    Some([base, s.src[0], s.src[1], l.target?])
+    Some([base, s.src[0], s.src[1], l.target()?])
 }
 
 /// Exact unsigned 32-bit division by a reciprocal. For scale S and

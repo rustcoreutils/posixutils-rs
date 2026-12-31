@@ -72,7 +72,7 @@ fn build_def_map(func: &Function) -> HashMap<PseudoId, Vec<(usize, usize)>> {
     let mut defs: HashMap<PseudoId, Vec<(usize, usize)>> = HashMap::new();
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (insn_idx, insn) in bb.insns.iter().enumerate() {
-            if let Some(target) = insn.target {
+            if let Some(target) = insn.target() {
                 defs.entry(target).or_default().push((bb_idx, insn_idx));
             }
         }
@@ -132,7 +132,7 @@ fn eliminate_dead_code(func: &mut Function) -> bool {
             }
 
             // If this instruction has a target that's not live, it's dead
-            if let Some(target) = insn.target {
+            if let Some(target) = insn.target() {
                 if !live.contains(&target) {
                     insn.kill();
                     changed = true;
@@ -193,7 +193,7 @@ fn fold_branches_to_unreachable(func: &mut Function) -> bool {
         if term.op != Opcode::Cbr {
             continue;
         }
-        let (Some(t), Some(f)) = (term.bb_true, term.bb_false) else {
+        let (Some(t), Some(f)) = (term.bb_true(), term.bb_false()) else {
             continue;
         };
         // One side leads only to undefined behaviour, so the other is the
@@ -346,13 +346,13 @@ mod tests {
 
         // Entry block
         let mut bb0 = BasicBlock::new(BasicBlockId(0));
-        bb0.children = vec![BasicBlockId(1)];
+        bb0.children = (vec![BasicBlockId(1)]).into();
         bb0.add_insn(Instruction::new(Opcode::Entry));
         bb0.add_insn(Instruction::br(BasicBlockId(1)));
 
         // Reachable block
         let mut bb1 = BasicBlock::new(BasicBlockId(1));
-        bb1.parents = vec![BasicBlockId(0)];
+        bb1.parents = (vec![BasicBlockId(0)]).into();
         bb1.add_insn(Instruction::ret(None));
 
         // Unreachable block (no path from entry)
@@ -389,7 +389,7 @@ mod tests {
 
         // Entry: cbr %0, .L1 (true: ret), .L2 (false: _exit + unreachable)
         let mut bb0 = BasicBlock::new(BasicBlockId(0));
-        bb0.children = vec![BasicBlockId(1), BasicBlockId(2)];
+        bb0.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         bb0.add_insn(Instruction::new(Opcode::Entry));
         bb0.add_insn(Instruction::cbr(
             PseudoId(0),
@@ -399,13 +399,13 @@ mod tests {
 
         // True branch
         let mut bb1 = BasicBlock::new(BasicBlockId(1));
-        bb1.parents = vec![BasicBlockId(0)];
+        bb1.parents = (vec![BasicBlockId(0)]).into();
         bb1.add_insn(Instruction::ret(Some(PseudoId(1))));
 
         // False branch — calls noreturn `_exit(0)`, then terminator Unreachable.
         // Pre-fix: this block was treated as unreachable, dropping the call.
         let mut bb2 = BasicBlock::new(BasicBlockId(2));
-        bb2.parents = vec![BasicBlockId(0)];
+        bb2.parents = (vec![BasicBlockId(0)]).into();
         bb2.add_insn(Instruction::call(
             None,
             "_exit",
@@ -450,7 +450,7 @@ mod tests {
         func.add_pseudo(Pseudo::val(PseudoId(1), 0));
 
         let mut bb0 = BasicBlock::new(BasicBlockId(0));
-        bb0.children = vec![BasicBlockId(1), BasicBlockId(2)];
+        bb0.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         bb0.add_insn(Instruction::new(Opcode::Entry));
         bb0.add_insn(Instruction::cbr(
             PseudoId(0),
@@ -459,12 +459,12 @@ mod tests {
         ));
 
         let mut bb1 = BasicBlock::new(BasicBlockId(1));
-        bb1.parents = vec![BasicBlockId(0)];
+        bb1.parents = (vec![BasicBlockId(0)]).into();
         bb1.add_insn(Instruction::ret(Some(PseudoId(1))));
 
         // Trivially unreachable (e.g. from __builtin_unreachable()).
         let mut bb2 = BasicBlock::new(BasicBlockId(2));
-        bb2.parents = vec![BasicBlockId(0)];
+        bb2.parents = (vec![BasicBlockId(0)]).into();
         bb2.add_insn(Instruction::new(Opcode::Unreachable));
 
         func.add_block(bb0);
@@ -638,13 +638,13 @@ mod tests {
 
         // Entry block (bb0): Entry, PhiSource, Br → bb1
         let mut bb0 = BasicBlock::new(BasicBlockId(0));
-        bb0.children = vec![BasicBlockId(1)];
+        bb0.children = (vec![BasicBlockId(1)]).into();
         bb0.add_insn(Instruction::new(Opcode::Entry));
 
         // PhiSource: %1 = phisrc %0, back-pointer → (bb1, %2)
         let mut phisrc =
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
-        phisrc.phi_list = vec![(BasicBlockId(1), PseudoId(2))];
+        *phisrc.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(2))];
         bb0.add_insn(phisrc);
 
         bb0.add_insn(Instruction::br(BasicBlockId(1)));
@@ -652,11 +652,11 @@ mod tests {
 
         // Merge block (bb1): Phi, Ret (no value — phi is dead)
         let mut bb1 = BasicBlock::new(BasicBlockId(1));
-        bb1.parents = vec![BasicBlockId(0)];
+        bb1.parents = (vec![BasicBlockId(0)]).into();
 
         // Phi: %2 = phi [bb0: %1]
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), PseudoId(1))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), PseudoId(1))];
         bb1.add_insn(phi);
 
         bb1.add_insn(Instruction::ret(None));
@@ -684,7 +684,7 @@ mod tests {
         // Build a PhiSource with back-pointer to (bb1, %2)
         let mut phisrc =
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
-        phisrc.phi_list = vec![(BasicBlockId(1), PseudoId(2))];
+        *phisrc.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(2))];
 
         let uses: Vec<_> = phisrc.uses().collect();
 
@@ -702,7 +702,7 @@ mod tests {
         let types = TypeTable::new(&Target::host());
 
         let mut phi = Instruction::phi(PseudoId(2), types.int_id, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), PseudoId(1))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), PseudoId(1))];
 
         let uses: Vec<_> = phi.uses().collect();
 
@@ -755,9 +755,9 @@ mod tests {
 
         // %1 = load the function pointer (this should stay live)
         let mut load = Instruction::new(Opcode::Load);
-        load.target = Some(PseudoId(1));
-        load.src = vec![PseudoId(2)]; // load from some address
-        load.typ = Some(types.pointer_to(types.int_id).unwrap());
+        load.set_target(Some(PseudoId(1)));
+        load.src = (vec![PseudoId(2)]).into(); // load from some address
+        load.set_typ(Some(types.pointer_to(types.int_id).unwrap()));
         load.size = Bits::new(64);
         bb.add_insn(load);
 

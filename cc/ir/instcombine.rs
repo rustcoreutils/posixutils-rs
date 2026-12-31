@@ -70,7 +70,7 @@ impl<'a> RunFacts<'a> {
                 if insn.op == Opcode::Nop {
                     continue;
                 }
-                if let Some(target) = insn.target {
+                if let Some(target) = insn.target() {
                     defs.insert(target, insn);
                     if matches!(insn.op, Opcode::Fabs | Opcode::Sqrt) {
                         never_lt_zero.insert(target);
@@ -187,7 +187,7 @@ fn byte_swap(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplificati
     }
     let full = u64::MAX >> (64 - bits);
     let tags = 0x8040201008040201u64 & full;
-    let mut pending = vec![(i.target?, false)];
+    let mut pending = vec![(i.target()?, false)];
     let mut values = Vec::new();
     let mut input = None;
     // Bound both tree expansion and storage for shared subexpressions.
@@ -203,7 +203,7 @@ fn byte_swap(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Simplificati
             } else {
                 Opcode::Bswap64
             };
-            op.src = vec![input?];
+            op.src = super::SmallOps::from([input?]);
             return Some(Simplification::Replace(Box::new(op)));
         };
         let Some(d) = f.defs.get(&id).filter(|d| {
@@ -268,7 +268,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
                 {
                     return None;
                 }
-                let dst = insn.target?;
+                let dst = insn.target()?;
                 if !func.is_plain_temp(dst) {
                     return None;
                 }
@@ -279,7 +279,12 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
                 ) {
                     args.sort_unstable();
                 }
-                let key = (std::mem::discriminant(&insn.op), insn.typ, insn.size, args);
+                let key = (
+                    std::mem::discriminant(&insn.op),
+                    insn.typ(),
+                    insn.size,
+                    args,
+                );
                 let (block, id) = *available.entry(key).or_insert((bb.id, dst));
                 (id != dst
                     && (block == bb.id
@@ -297,11 +302,11 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
             // `Reg` may be converted, so a fold of any other target is not
             // collected at all.
             if matches!(result, Simplification::FoldToFloat(_))
-                && !insn.target.is_some_and(|t| func.is_plain_temp(t))
+                && !insn.target().is_some_and(|t| func.is_plain_temp(t))
             {
                 continue;
             }
-            if let Some(target) = insn.target {
+            if let Some(target) = insn.target() {
                 match &result {
                     Simplification::FoldToConst(v) => {
                         consts.record_int(target, insn.size.get(), *v)
@@ -327,7 +332,7 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
         changed |= match simplification {
             Simplification::CopyFrom(src) => {
                 let insn = &func.blocks[bb_idx].insns[insn_idx];
-                let copy = make_copy_from_parts(insn.target, insn.typ, insn.size, src);
+                let copy = make_copy_from_parts(insn.target(), insn.typ(), insn.size, src);
                 func.blocks[bb_idx].insns[insn_idx] = copy;
                 true
             }
@@ -347,9 +352,8 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
                     .or_insert_with(|| func.create_const_pseudo(rhs_const));
                 let insn = &mut func.blocks[bb_idx].insns[insn_idx];
                 insn.op = op;
-                insn.src = vec![lhs, c];
-                insn.src_typ = None;
-                insn.src_size = Bits::ZERO;
+                insn.src = super::SmallOps::from([lhs, c]);
+                insn.clear_payload();
                 true
             }
         };
@@ -402,14 +406,14 @@ fn try_simplify(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
         }
         // Only propagate an integer as floating point if the target
         // represents it exactly under every rounding mode.
-        Opcode::SCvtF | Opcode::UCvtF if matches!(insn.src_size.get(), 8 | 16 | 32 | 64) => {
+        Opcode::SCvtF | Opcode::UCvtF if matches!(insn.src_size().get(), 8 | 16 | 32 | 64) => {
             let v = consts.get_at(
                 *insn.src.first()?,
-                insn.src_size.get(),
+                insn.src_size().get(),
                 insn.op == Opcode::SCvtF,
             )?;
             facts
-                .fp_format(insn.typ)?
+                .fp_format(insn.typ())?
                 .holds_integer_magnitude(v.unsigned_abs())
                 .then(|| Simplification::FoldToFloat(FloatVal::from_i128(v)))
         }
@@ -449,14 +453,11 @@ fn make_copy_from_parts(
     size: Bits,
     src: PseudoId,
 ) -> Instruction {
-    Instruction {
-        op: Opcode::Copy,
-        target,
-        src: vec![src],
-        typ,
-        size,
-        ..Default::default()
-    }
+    let mut insn = Instruction::new(Opcode::Copy).with_src(src);
+    insn.set_target(target);
+    insn.set_typ(typ);
+    insn.size = size;
+    insn
 }
 
 /// If `v` read unsigned at `width` bits (`width <= 64`) is a power of two
@@ -585,7 +586,7 @@ fn simplify_sub(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Opti
                 let (x, a) = as_add_sub_const(src1, size, consts, facts)?;
                 if a == b {
                     let mut diff = insn.clone();
-                    diff.src = vec![x, y];
+                    diff.src = super::SmallOps::from([x, y]);
                     return Some(Simplification::Replace(Box::new(diff)));
                 }
             }
@@ -891,8 +892,8 @@ fn simplify_bitwise(
                 }
                 if d.op == Opcode::Zext
                     && d.size == insn.size
-                    && d.src_size.get() > 0
-                    && mask.trailing_ones() >= d.src_size.get()
+                    && d.src_size().get() > 0
+                    && mask.trailing_ones() >= d.src_size().get()
                 {
                     return Some(Simplification::CopyFrom(x));
                 }
@@ -1074,7 +1075,7 @@ fn simplify_comparison(
 /// is also never true. See `CmpFacts::relation` for the algebra, and for why
 /// a float `(x >= y) || (x < y)` is not decided.
 fn decided(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Simplification> {
-    let target = insn.target?;
+    let target = insn.target()?;
     match facts
         .cmps
         .relation(consts, target, insn.size.get().max(1))?
@@ -1092,7 +1093,7 @@ fn decided(insn: &Instruction, consts: &ConstMap, facts: &RunFacts) -> Option<Si
             }
             let op = cmp.mask.int_op(signed)?;
             let src_typ = cmp.src_typ?;
-            let typ = insn.typ?;
+            let typ = insn.typ()?;
             if cmp.width == 0 {
                 return None;
             }
@@ -1167,9 +1168,9 @@ fn redundant_extension(i: &Instruction, c: &ConstMap, f: &RunFacts) -> Option<Si
         return None;
     }
     // root follows copies and truncations retaining at least src_size bits.
-    let id = c.root(*i.src.first()?, i.src_size.get());
+    let id = c.root(*i.src.first()?, i.src_size().get());
     let old = f.defs.get(&id)?;
-    (old.op == i.op && old.size == i.size && old.src_size <= i.src_size)
+    (old.op == i.op && old.size == i.size && old.src_size() <= i.src_size())
         .then_some(Simplification::CopyFrom(id))
 }
 
@@ -1254,7 +1255,7 @@ fn simplify_fbinop(
     let width = insn.size.max(Bits::new(1));
     let a = consts.fget(insn.src[0], width.get())?;
     let b = consts.fget(insn.src[1], width.get())?;
-    let fmt = facts.fp_format(insn.typ)?;
+    let fmt = facts.fp_format(insn.typ())?;
     eval_fbinop(insn.op, fmt, a, b, facts.func.fp_rounding).map(Simplification::FoldToFloat)
 }
 
@@ -1265,7 +1266,7 @@ fn simplify_fternop(
     facts: &RunFacts,
 ) -> Option<Simplification> {
     let width = insn.size.max(Bits::new(1));
-    let (Some(fmt), [a, b, c]) = (facts.fp_format(insn.typ), insn.src.as_slice()) else {
+    let (Some(fmt), [a, b, c]) = (facts.fp_format(insn.typ()), insn.src.as_slice()) else {
         return None;
     };
     let a = consts.fget(*a, width.get())?;
@@ -1288,7 +1289,7 @@ fn simplify_funop(
         return None;
     }
     let a = consts.fget(insn.src[0], insn.size.get().max(1))?;
-    let fmt = facts.fp_format(insn.typ)?;
+    let fmt = facts.fp_format(insn.typ())?;
     eval_funop(insn.op, fmt, a, facts.func.fp_rounding).map(Simplification::FoldToFloat)
 }
 
@@ -1303,7 +1304,7 @@ fn simplify_fcvtf(
     }
     let a = consts.fget(insn.src[0], insn.operand_width().get())?;
     let src_fmt = facts.fp_format(insn.operand_type())?;
-    let dst_fmt = facts.fp_format(insn.typ)?;
+    let dst_fmt = facts.fp_format(insn.typ())?;
     eval_fcvtf(insn.op, src_fmt, dst_fmt, a, facts.func.fp_rounding)
         .map(Simplification::FoldToFloat)
 }
@@ -2111,8 +2112,8 @@ mod tests {
             let (_, size) = bit_opcode(op).unwrap();
             let mut insn =
                 Instruction::unop(op, PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
-            insn.src_typ = Some(types.ulonglong_id);
-            insn.src_size = Bits::new(size);
+            insn.set_src_typ(Some(types.ulonglong_id));
+            insn.set_src_size(Bits::new(size));
             let pseudos = vec![
                 Pseudo::val(PseudoId(0), operand),
                 Pseudo::reg(PseudoId(1), 1),
@@ -2122,7 +2123,7 @@ mod tests {
             assert!(run(&mut func, &host_types()), "{op:?} of {operand:#x}");
             let result_insn = &func.blocks[0].insns[1];
             assert_eq!(result_insn.op, Opcode::Copy);
-            assert_eq!(result_insn.typ, Some(types.int_id));
+            assert_eq!(result_insn.typ(), Some(types.int_id));
             assert_eq!(result_insn.size, Bits::new(32), "the count is an int");
             assert_eq!(func.const_val(result_insn.src[0]), Some(count));
         }
@@ -3019,7 +3020,7 @@ mod tests {
         assert!(run(&mut func, &host_types()));
         let insn = insn_at(&func, 0);
         assert_eq!(insn.op, Opcode::Copy);
-        assert_eq!(insn.typ, Some(types.int_id));
+        assert_eq!(insn.typ(), Some(types.int_id));
         assert_eq!(insn.size, types.value_bits(types.int_id));
     }
 
@@ -3464,8 +3465,8 @@ mod tests {
             .with_target(PseudoId(1))
             .with_src(PseudoId(0))
             .with_type_and_size(types.int_id, Bits::new(dst_size));
-        insn.src_typ = Some(types.double_id);
-        insn.src_size = Bits::new(64);
+        insn.set_src_typ(Some(types.double_id));
+        insn.set_src_size(Bits::new(64));
         let mut func =
             make_test_func_with_insns(vec![insn], vec![fval(0, v), Pseudo::reg(PseudoId(1), 1)]);
         run(&mut func, &host_types());
@@ -3534,14 +3535,14 @@ mod tests {
             .with_target(PseudoId(1))
             .with_src(PseudoId(0))
             .with_type_and_size(types.int_id, Bits::new(32));
-        insn.src_typ = Some(types.double_id);
-        insn.src_size = Bits::new(64);
+        insn.set_src_typ(Some(types.double_id));
+        insn.set_src_size(Bits::new(64));
         let mut func =
             make_test_func_with_insns(vec![insn], vec![fval(0, -2.0), Pseudo::reg(PseudoId(1), 1)]);
         assert!(run(&mut func, &host_types()));
         let got = insn_at(&func, 0);
         assert_eq!(got.op, Opcode::Copy);
-        assert_eq!((got.typ, got.size), (Some(types.int_id), Bits::new(32)));
+        assert_eq!((got.typ(), got.size), (Some(types.int_id), Bits::new(32)));
     }
 
     /// `CopySign` of constants folds at every width and for every pair: the
@@ -3912,8 +3913,8 @@ mod tests {
             .with_target(PseudoId(1))
             .with_src(PseudoId(0))
             .with_type_and_size(dst.0, Bits::new(dst.1));
-        insn.src_typ = Some(src.0);
-        insn.src_size = Bits::new(src.1);
+        insn.set_src_typ(Some(src.0));
+        insn.set_src_size(Bits::new(src.1));
         let mut func =
             make_test_func_with_insns(vec![insn], vec![fval(0, v), Pseudo::reg(PseudoId(1), 1)]);
         run(&mut func, &host_types());
@@ -3993,7 +3994,7 @@ mod tests {
             .with_target(PseudoId(1))
             .with_src(PseudoId(0))
             .with_type_and_size(types.int_id, Bits::new(dst_size));
-        insn.src_size = Bits::new(src_size);
+        insn.set_src_size(Bits::new(src_size));
         let mut func = make_test_func_with_insns(
             vec![insn],
             vec![Pseudo::val(PseudoId(0), v), Pseudo::reg(PseudoId(1), 1)],

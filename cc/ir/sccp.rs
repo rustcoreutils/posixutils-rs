@@ -115,7 +115,7 @@ fn solve(func: &mut Function, final_answers: bool) -> bool {
             .iter()
             .flat_map(|b| &b.insns)
             .filter(|i| i.op == Opcode::ConstantP)
-            .filter_map(|i| Some((i.target?, *i.src.first()?)))
+            .filter_map(|i| Some((i.target()?, *i.src.first()?)))
             .collect(),
     }
     .run(func)
@@ -233,11 +233,11 @@ impl SparseAnalysis for Solver {
             },
 
             // The value is on the target pseudo and was seeded there.
-            Opcode::SetVal => self.get(insn.target.unwrap_or(PseudoId(0))),
+            Opcode::SetVal => self.get(insn.target().unwrap_or(PseudoId(0))),
 
             Opcode::Phi => {
                 let mut acc = Val::Top;
-                for (pred, incoming) in &insn.phi_list {
+                for (pred, incoming) in insn.phi_list() {
                     if self.core.is_edge_executable(*pred, block) {
                         acc = acc.meet(self.get(*incoming));
                     }
@@ -323,30 +323,30 @@ mod tests {
         let mut b0 = BasicBlock::new(entry);
         b0.add_insn(Instruction::new(Opcode::Entry));
         b0.add_insn(Instruction::cbr(c, then, els));
-        b0.children = vec![then, els];
+        b0.children = (vec![then, els]).into();
 
         let mut b1 = BasicBlock::new(then);
         let mut ps1 = Instruction::phi_source(PseudoId(12), PseudoId(10), int, Bits::new(32));
-        ps1.phi_list = vec![(merge, PseudoId(14))];
+        *ps1.phi_list_mut() = vec![(merge, PseudoId(14))];
         b1.add_insn(ps1);
         b1.add_insn(Instruction::br(merge));
-        b1.parents = vec![entry];
-        b1.children = vec![merge];
+        b1.parents = (vec![entry]).into();
+        b1.children = (vec![merge]).into();
 
         let mut b2 = BasicBlock::new(els);
         let mut ps2 = Instruction::phi_source(PseudoId(13), PseudoId(11), int, Bits::new(32));
-        ps2.phi_list = vec![(merge, PseudoId(14))];
+        *ps2.phi_list_mut() = vec![(merge, PseudoId(14))];
         b2.add_insn(ps2);
         b2.add_insn(Instruction::br(merge));
-        b2.parents = vec![entry];
-        b2.children = vec![merge];
+        b2.parents = (vec![entry]).into();
+        b2.children = (vec![merge]).into();
 
         let mut b3 = BasicBlock::new(merge);
         let mut phi = Instruction::phi(PseudoId(14), int, Bits::new(32));
-        phi.phi_list = vec![(then, PseudoId(12)), (els, PseudoId(13))];
+        *phi.phi_list_mut() = vec![(then, PseudoId(12)), (els, PseudoId(13))];
         b3.add_insn(phi);
         b3.add_insn(Instruction::ret(Some(PseudoId(14))));
-        b3.parents = vec![then, els];
+        b3.parents = (vec![then, els]).into();
 
         for bb in [b0, b1, b2, b3] {
             func.add_block(bb);
@@ -367,9 +367,9 @@ mod tests {
         assert!(run(&mut func));
         let t = terminator(&func, 0);
         assert_eq!(t.op, Opcode::Br);
-        assert_eq!(t.bb_true, Some(BasicBlockId(1)));
-        assert_eq!(t.bb_false, None, "a folded Cbr must not keep bb_false");
-        assert_eq!(func.blocks[0].children, vec![BasicBlockId(1)]);
+        assert_eq!(t.bb_true(), Some(BasicBlockId(1)));
+        assert_eq!(t.bb_false(), None, "a folded Cbr must not keep bb_false");
+        assert_eq!(func.blocks[0].children.as_slice(), &[BasicBlockId(1)]);
         assert!(
             !func.blocks[2].parents.contains(&BasicBlockId(0)),
             "the dropped successor must lose its parent edge too"
@@ -382,8 +382,8 @@ mod tests {
         assert!(run(&mut func));
         let t = terminator(&func, 0);
         assert_eq!(t.op, Opcode::Br);
-        assert_eq!(t.bb_true, Some(BasicBlockId(2)));
-        assert_eq!(func.blocks[0].children, vec![BasicBlockId(2)]);
+        assert_eq!(t.bb_true(), Some(BasicBlockId(2)));
+        assert_eq!(func.blocks[0].children.as_slice(), &[BasicBlockId(2)]);
     }
 
     #[test]
@@ -412,7 +412,7 @@ mod tests {
         assert!(run(&mut func));
         let phi = &func.blocks[3].insns[0];
         assert_eq!(phi.op, Opcode::Copy);
-        assert!(phi.phi_list.is_empty(), "a folded phi keeps no incoming");
+        assert!(phi.phi_list().is_empty(), "a folded phi keeps no incoming");
         assert_eq!(func.const_val(phi.src[0]), Some(5));
 
         let mut other = diamond(Pseudo::val(PseudoId(1), 1), 5, 9);
@@ -495,12 +495,12 @@ mod tests {
                 BasicBlockId(1),
                 BasicBlockId(2),
             ));
-            b0.children = vec![BasicBlockId(1), BasicBlockId(2)];
+            b0.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
             func.add_block(b0);
             for id in [BasicBlockId(1), BasicBlockId(2)] {
                 let mut bb = BasicBlock::new(id);
                 bb.add_insn(Instruction::ret(None));
-                bb.parents = vec![BasicBlockId(0)];
+                bb.parents = (vec![BasicBlockId(0)]).into();
                 func.add_block(bb);
             }
             func.entry = BasicBlockId(0);
@@ -508,7 +508,7 @@ mod tests {
             assert!(run(&mut func), "{op:?}");
             let t = terminator(&func, 0);
             assert_eq!(t.op, Opcode::Br, "{op:?}");
-            assert_eq!(t.bb_true, Some(taken), "{op:?}");
+            assert_eq!(t.bb_true(), Some(taken), "{op:?}");
         }
     }
 
@@ -547,12 +547,12 @@ mod tests {
             BasicBlockId(1),
             BasicBlockId(2),
         ));
-        b0.children = vec![BasicBlockId(1), BasicBlockId(2)];
+        b0.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
         func.add_block(b0);
         for id in [BasicBlockId(1), BasicBlockId(2)] {
             let mut bb = BasicBlock::new(id);
             bb.add_insn(Instruction::ret(None));
-            bb.parents = vec![BasicBlockId(0)];
+            bb.parents = (vec![BasicBlockId(0)]).into();
             func.add_block(bb);
         }
         func.entry = BasicBlockId(0);
@@ -560,7 +560,7 @@ mod tests {
         assert!(run(&mut func));
         let t = terminator(&func, 0);
         assert_eq!(t.op, Opcode::Br, "x == copy(x) is always true");
-        assert_eq!(t.bb_true, Some(BasicBlockId(1)));
+        assert_eq!(t.bb_true(), Some(BasicBlockId(1)));
     }
 
     // Safety
@@ -587,8 +587,8 @@ mod tests {
             func.next_pseudo = 5;
 
             let mut insn = Instruction::new(op);
-            insn.target = Some(PseudoId(2));
-            insn.src = vec![PseudoId(1), PseudoId(1)];
+            insn.set_target(Some(PseudoId(2)));
+            insn.src = (vec![PseudoId(1), PseudoId(1)]).into();
             insn.size = Bits::new(32);
 
             let mut b0 = BasicBlock::new(BasicBlockId(0));
@@ -599,12 +599,12 @@ mod tests {
                 BasicBlockId(1),
                 BasicBlockId(2),
             ));
-            b0.children = vec![BasicBlockId(1), BasicBlockId(2)];
+            b0.children = (vec![BasicBlockId(1), BasicBlockId(2)]).into();
             func.add_block(b0);
             for id in [BasicBlockId(1), BasicBlockId(2)] {
                 let mut bb = BasicBlock::new(id);
                 bb.add_insn(Instruction::ret(None));
-                bb.parents = vec![BasicBlockId(0)];
+                bb.parents = (vec![BasicBlockId(0)]).into();
                 func.add_block(bb);
             }
             func.entry = BasicBlockId(0);
@@ -647,7 +647,7 @@ mod tests {
         let folded = &func.blocks[0].insns[1];
         assert_eq!(folded.op, Opcode::Copy);
         assert_eq!(func.const_val(folded.src[0]), Some(1));
-        assert_eq!(folded.typ, Some(types.int_id), "not the operand type");
+        assert_eq!(folded.typ(), Some(types.int_id), "not the operand type");
         assert_eq!(folded.size, types.value_bits(types.int_id));
     }
 
@@ -706,13 +706,13 @@ mod tests {
         }));
         b0.add_insn(asm);
         b0.add_insn(Instruction::br(fall));
-        b0.children = vec![fall, label];
+        b0.children = (vec![fall, label]).into();
         func.add_block(b0);
 
         for id in [label, fall] {
             let mut bb = BasicBlock::new(id);
             bb.add_insn(Instruction::ret(None));
-            bb.parents = vec![entry];
+            bb.parents = (vec![entry]).into();
             func.add_block(bb);
         }
         func.entry = entry;

@@ -604,7 +604,7 @@ impl<'a> Walk<'a> {
         // I1 and I9 -- recorded here, judged in `finish`. Non-memory inline-asm
         // outputs are ordinary SSA definitions, with no exemption.
         if self.stage == Stage::Ssa {
-            if let Some(t) = insn.target {
+            if let Some(t) = insn.target() {
                 self.defs.entry(t).or_default().push(at);
             }
             if insn.op == Opcode::Asm {
@@ -619,7 +619,7 @@ impl<'a> Walk<'a> {
         }
 
         // I13 -- recorded here, judged in `finish`.
-        let named = insn.target.into_iter().chain(insn.uses()).chain(
+        let named = insn.target().into_iter().chain(insn.uses()).chain(
             insn.extra()
                 .asm_data
                 .iter()
@@ -662,11 +662,11 @@ impl<'a> Walk<'a> {
         }
 
         // I6
-        if insn.op.addresses_memory() && i32::try_from(insn.offset).is_err() {
+        if insn.op.addresses_memory() && i32::try_from(insn.offset()).is_err() {
             self.report(
                 at,
                 Invariant::DisplacementOutOfRange {
-                    offset: insn.offset,
+                    offset: insn.offset(),
                 },
             );
         }
@@ -677,14 +677,15 @@ impl<'a> Walk<'a> {
         }
 
         // I10
-        if insn.op.reads_another_type() && (insn.src_typ.is_none() || insn.src_size == Bits::new(0))
+        if insn.op.reads_another_type()
+            && (insn.src_typ().is_none() || insn.src_size() == Bits::new(0))
         {
             self.report(at, Invariant::MissingOperandType);
         }
 
         // I12, of a width change that records its source width at all
-        if insn.op.is_int_width_change() && insn.src_size != Bits::ZERO {
-            let (from, to) = (insn.src_size, insn.size);
+        if insn.op.is_int_width_change() && insn.src_size() != Bits::ZERO {
+            let (from, to) = (insn.src_size(), insn.size);
             let as_said = if insn.op == Opcode::Trunc {
                 Bits::ZERO < to && to < from
             } else {
@@ -808,7 +809,7 @@ impl<'a> Walk<'a> {
                 if state.seen_non_phi {
                     self.report(at, Invariant::PhiNotAtHead);
                 }
-                let along: Vec<BasicBlockId> = insn.phi_list.iter().map(|(p, _)| *p).collect();
+                let along: Vec<BasicBlockId> = insn.phi_list().iter().map(|(p, _)| *p).collect();
                 let set: HashSet<BasicBlockId> = along.iter().copied().collect();
                 if set.len() != along.len() || set != state.parents {
                     self.report(
@@ -831,7 +832,7 @@ impl<'a> Walk<'a> {
                 self.phi_sources.push(PhiSourceRecord {
                     at,
                     block: state.id,
-                    target: insn.target,
+                    target: insn.target(),
                     dest,
                 });
             }
@@ -965,8 +966,8 @@ impl<'a> Walk<'a> {
             else {
                 continue;
             };
-            for &(pred, operand) in &phi.phi_list {
-                if let Some(phi_target) = phi.target {
+            for &(pred, operand) in phi.phi_list() {
+                if let Some(phi_target) = phi.target() {
                     phi_operands.insert((phi_block, phi_target, pred, operand));
                 }
                 let from_pred = self.defs.get(&operand).is_some_and(|sites| {
@@ -1124,8 +1125,8 @@ mod tests {
 
     fn copy_insn(dst: u32, src: u32) -> Instruction {
         let mut i = Instruction::new(Opcode::Copy);
-        i.target = Some(PseudoId(dst));
-        i.src = vec![PseudoId(src)];
+        i.set_target(Some(PseudoId(dst)));
+        i.src = (vec![PseudoId(src)]).into();
         i
     }
 
@@ -1187,7 +1188,7 @@ mod tests {
             (atomic(max), true),
             (atomic(max + 1), false),
         ] {
-            let offset = insn.offset;
+            let offset = insn.offset();
             let mut func = fresh_func("t");
             for i in 0..=1 {
                 func.add_pseudo(Pseudo::reg(PseudoId(i), i));
@@ -1284,8 +1285,8 @@ mod tests {
         }
         // Phi defines %2 (single def).
         let mut phi = Instruction::new(Opcode::Phi);
-        phi.target = Some(PseudoId(2));
-        phi.phi_list = vec![
+        phi.set_target(Some(PseudoId(2)));
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(0)),
             (BasicBlockId(2), PseudoId(1)),
         ];
@@ -1294,9 +1295,9 @@ mod tests {
         // PhiSource defines %3 and back-points at %2 (must not be counted
         // as a second def of %2).
         let mut psrc = Instruction::new(Opcode::PhiSource);
-        psrc.target = Some(PseudoId(3));
-        psrc.src = vec![PseudoId(0)];
-        psrc.phi_list = vec![(BasicBlockId(5), PseudoId(2))];
+        psrc.set_target(Some(PseudoId(3)));
+        psrc.src = (vec![PseudoId(0)]).into();
+        *psrc.phi_list_mut() = vec![(BasicBlockId(5), PseudoId(2))];
         push(&mut func, psrc);
 
         // The CFG here is not a real one; only I1 is under test.
@@ -1439,17 +1440,17 @@ mod tests {
         ));
         let mut b1 = BasicBlock::new(BasicBlockId(1));
         let mut src1 = Instruction::phi_source(PseudoId(4), PseudoId(1), int, Bits::new(32));
-        src1.phi_list = vec![(BasicBlockId(3), PseudoId(3))];
+        *src1.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(3))];
         b1.add_insn(src1);
         b1.add_insn(Instruction::br(BasicBlockId(3)));
         let mut b2 = BasicBlock::new(BasicBlockId(2));
         let mut src2 = Instruction::phi_source(PseudoId(5), PseudoId(2), int, Bits::new(32));
-        src2.phi_list = vec![(BasicBlockId(3), PseudoId(3))];
+        *src2.phi_list_mut() = vec![(BasicBlockId(3), PseudoId(3))];
         b2.add_insn(src2);
         b2.add_insn(Instruction::br(BasicBlockId(3)));
         let mut b3 = BasicBlock::new(BasicBlockId(3));
         let mut phi = Instruction::phi(PseudoId(3), int, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(4)),
             (BasicBlockId(2), PseudoId(5)),
         ];
@@ -1533,7 +1534,7 @@ mod tests {
     #[test]
     fn i9_a_phi_missing_an_incoming_edge_is_flagged() {
         let mut f = diamond();
-        f.blocks[3].insns[0].phi_list.pop();
+        f.blocks[3].insns[0].phi_list_mut().pop();
         let e = cfg_errors(&f, Stage::Ssa);
         assert!(
             e.iter().any(|m| m.contains("takes operands along")),
@@ -1550,7 +1551,7 @@ mod tests {
     #[test]
     fn i9_a_phisource_feeding_a_non_successor_is_flagged() {
         let mut f = diamond();
-        f.blocks[1].insns[0].phi_list = vec![(BasicBlockId(2), PseudoId(3))];
+        *f.blocks[1].insns[0].phi_list_mut() = vec![(BasicBlockId(2), PseudoId(3))];
         let e = cfg_errors(&f, Stage::Ssa);
         assert!(e.iter().any(|m| m.contains("not a successor")), "{e:?}");
     }
@@ -1575,7 +1576,7 @@ mod tests {
         assert!(not_from_pred(&diamond()).is_empty());
 
         let mut f = diamond();
-        f.blocks[3].insns[0].phi_list = vec![
+        *f.blocks[3].insns[0].phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(5)),
             (BasicBlockId(2), PseudoId(4)),
         ];
@@ -1589,11 +1590,11 @@ mod tests {
 
         let mut f = diamond();
         f.blocks[2].insns.insert(0, copy_insn(6, 2));
-        f.blocks[3].insns[0].phi_list[1].1 = PseudoId(6);
+        f.blocks[3].insns[0].phi_list_mut()[1].1 = PseudoId(6);
         assert_eq!(not_from_pred(&f), vec![(BasicBlockId(2), PseudoId(6))]);
 
         let mut f = diamond();
-        f.blocks[3].insns[0].phi_list[1].1 = PseudoId(7);
+        f.blocks[3].insns[0].phi_list_mut()[1].1 = PseudoId(7);
         let errors = validate_function(&f).unwrap_err();
         assert!(
             errors.iter().any(|e| e.to_string().starts_with(
@@ -1616,7 +1617,7 @@ mod tests {
         f.rebuild_block_idx();
         assert!(validate_function(&f).is_ok(), "{:?}", validate_function(&f));
         assert_eq!(
-            f.blocks[2].insns[0].phi_list,
+            f.blocks[2].insns[0].phi_list(),
             vec![(BasicBlockId(1), PseudoId(4))]
         );
     }
@@ -1664,7 +1665,7 @@ mod tests {
             (cmp.operand_type(), cmp.operand_width().get()),
             (Some(types.long_id), 64)
         );
-        assert_eq!((cmp.typ, cmp.size.get()), (Some(types.int_id), 32));
+        assert_eq!((cmp.typ(), cmp.size.get()), (Some(types.int_id), 32));
         push(&mut func, cmp);
         assert!(
             validate_function(&func).is_ok(),
@@ -1694,8 +1695,8 @@ mod tests {
         (to, size): (TypeId, u32),
     ) -> Instruction {
         let mut insn = Instruction::unop(op, PseudoId(1), PseudoId(0), to, Bits::new(size));
-        insn.src_typ = Some(from);
-        insn.src_size = Bits::new(from_size);
+        insn.set_src_typ(Some(from));
+        insn.set_src_size(Bits::new(from_size));
         insn
     }
 
@@ -1720,14 +1721,14 @@ mod tests {
             assert!(op.reads_another_type(), "{op:?}");
             assert_eq!(kinds_of(conversion(op, from, to)), vec![], "{op:?}");
             let mut bare = conversion(op, from, to);
-            bare.src_size = Bits::new(0);
+            bare.set_src_size(Bits::new(0));
             assert_eq!(
                 kinds_of(bare),
                 vec![Invariant::MissingOperandType],
                 "{op:?}"
             );
             let mut bare = conversion(op, from, to);
-            bare.src_typ = None;
+            bare.set_src_typ(None);
             assert_eq!(
                 kinds_of(bare),
                 vec![Invariant::MissingOperandType],
@@ -1859,17 +1860,17 @@ mod tests {
 
         // b0 -> b1; b0 has an orphan PhiSource pointing to a non-existent phi %9 in b1
         let mut ps = Instruction::phi_source(PseudoId(2), PseudoId(1), types.int_id, Bits::new(32));
-        ps.phi_list = vec![(BasicBlockId(1), PseudoId(9))];
+        *ps.phi_list_mut() = vec![(BasicBlockId(1), PseudoId(9))];
         push(&mut f, ps);
         terminate(&mut f, Instruction::br(BasicBlockId(1)));
-        f.blocks[0].children = vec![BasicBlockId(1)];
+        f.blocks[0].children = (vec![BasicBlockId(1)]).into();
 
         let mut b1 = BasicBlock::new(BasicBlockId(1));
-        b1.parents = vec![BasicBlockId(0)];
+        b1.parents = (vec![BasicBlockId(0)]).into();
         // Put a Copy BEFORE the Phi in b1!
         b1.add_insn(copy_insn(4, 1));
         let mut phi = Instruction::phi(PseudoId(3), types.int_id, Bits::new(32));
-        phi.phi_list = vec![(BasicBlockId(0), PseudoId(2))];
+        *phi.phi_list_mut() = vec![(BasicBlockId(0), PseudoId(2))];
         b1.add_insn(phi);
         b1.add_insn(Instruction::ret(Some(PseudoId(3))));
         f.add_block(b1);
@@ -1891,7 +1892,7 @@ mod tests {
         f.add_pseudo(Pseudo::val(PseudoId(1), 1));
         // Call with 1 arg in src but 0 arg_types and no callee name.
         let mut call = Instruction::new(Opcode::Call);
-        call.src = vec![PseudoId(1)];
+        call.src = (vec![PseudoId(1)]).into();
         push(&mut f, call);
 
         let errs = validate_function(&f).unwrap_err();

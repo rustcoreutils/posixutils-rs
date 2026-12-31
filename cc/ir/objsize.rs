@@ -593,7 +593,7 @@ impl<'w, 'a, 's> Walker<'w, 'a, 's> {
         else {
             return Reach::Unknown;
         };
-        let arms: Vec<PseudoId> = d.phi_list.iter().map(|&(_, v)| v).collect();
+        let arms: Vec<PseudoId> = d.phi_list().iter().map(|&(_, v)| v).collect();
         let past_the_phi = off.run.len();
         self.open.insert(p, off.clone());
         let joined = self.join(&arms, off);
@@ -728,7 +728,7 @@ impl<'w, 'a, 's> Walker<'w, 'a, 's> {
             return None;
         }
         Some(Extent::Duplicate {
-            call: d.target?,
+            call: d.target()?,
             s: Operand {
                 value: *d.src.first()?,
                 typ: *d.extra().arg_types.first()?,
@@ -815,7 +815,8 @@ impl<'a, 's> Computer<'a, 's> {
             let result = self.size(&am, &mut out, pos, query.otype().minimum, &size);
             let insn = &mut self.func.blocks[b].insns[i];
             insn.op = Opcode::Copy;
-            insn.src = vec![result];
+            insn.src = super::SmallOps::from([result]);
+            insn.clear_payload();
             self.inserts.push(((b, i), out));
         }
         // From the last, so that the sites still to come keep their index.
@@ -1207,7 +1208,7 @@ mod tests {
                 .blocks
                 .iter()
                 .flat_map(|b| &b.insns)
-                .find(|i| i.target == Some(t))
+                .find(|i| i.target() == Some(t))
                 .unwrap_or_else(|| panic!("nothing defines {t:?}"))
         }
 
@@ -1220,7 +1221,7 @@ mod tests {
                 .blocks
                 .iter()
                 .flat_map(|b| &b.insns)
-                .find(|i| i.target == Some(t))
+                .find(|i| i.target() == Some(t))
                 .unwrap();
             match insn.op {
                 Opcode::Copy => Some(self.func.const_val(insn.src[0]).unwrap() as u64),
@@ -1330,13 +1331,13 @@ mod tests {
         let ptr = fx.ptr();
         let (entry, body) = (BasicBlockId(0), BasicBlockId(1));
         let mut src = Instruction::phi_source(from_entry, init, ptr, Bits::new(64));
-        src.phi_list = vec![(body, p)];
+        *src.phi_list_mut() = vec![(body, p)];
         fx.push(0, src);
         fx.func.add_block(BasicBlock::new(body));
         let mut phi = Instruction::new(Opcode::Phi)
             .with_target(p)
             .with_type_and_size(ptr, Bits::new(64));
-        phi.phi_list = vec![(entry, from_entry), (body, from_loop)];
+        *phi.phi_list_mut() = vec![(entry, from_entry), (body, from_loop)];
         fx.push(1, phi);
         let k = fx.konst(step);
         let next = fx.fresh();
@@ -1345,7 +1346,7 @@ mod tests {
             Instruction::binop(Opcode::Add, next, p, k, ptr, Bits::new(64)),
         );
         let mut back = Instruction::phi_source(from_loop, next, ptr, Bits::new(64));
-        back.phi_list = vec![(body, p)];
+        *back.phi_list_mut() = vec![(body, p)];
         fx.push(1, back);
         fx.max_min(p)
     }
@@ -1482,7 +1483,7 @@ mod tests {
         let (strlen, strdup) = (at("strlen"), at("strdup"));
         assert_eq!(strlen + 1, strdup);
         assert_eq!(insns[strlen].src, vec![s]);
-        let len = insns[strlen].target.unwrap();
+        let len = insns[strlen].target().unwrap();
         assert_eq!(fx.value(t, &[(len, 5)].into_iter().collect()), 6);
 
         let mut fx = Fx::new();
@@ -1552,22 +1553,22 @@ mod tests {
                 call.extra_mut().known = Some(LibFn::Malloc);
                 fx.push(block, call);
                 let mut src = Instruction::phi_source(from, a, ptr, Bits::new(64));
-                src.phi_list = vec![(ids[2], p)];
+                *src.phi_list_mut() = vec![(ids[2], p)];
                 fx.push(block, src);
                 fx.push(block, Instruction::br(ids[2]));
             }
             let mut phi = Instruction::new(Opcode::Phi)
                 .with_target(p)
                 .with_type_and_size(ptr, Bits::new(64));
-            phi.phi_list = vec![(ids[0], from1), (ids[1], from2)];
+            *phi.phi_list_mut() = vec![(ids[0], from1), (ids[1], from2)];
             fx.push(3, phi);
-            fx.func.blocks[0].children = vec![ids[0], ids[1]];
-            fx.func.blocks[1].children = vec![ids[2]];
-            fx.func.blocks[2].children = vec![ids[2]];
+            fx.func.blocks[0].children = (vec![ids[0], ids[1]]).into();
+            fx.func.blocks[1].children = (vec![ids[2]]).into();
+            fx.func.blocks[2].children = (vec![ids[2]]).into();
             for block in &mut fx.func.blocks[1..3] {
-                block.parents = vec![BasicBlockId(0)];
+                block.parents = (vec![BasicBlockId(0)]).into();
             }
-            fx.func.blocks[3].parents = vec![ids[0], ids[1]];
+            fx.func.blocks[3].parents = (vec![ids[0], ids[1]]).into();
             let t = fx.fresh();
             fx.push(
                 3,
@@ -1600,13 +1601,13 @@ mod tests {
             let first = fx.call("malloc", Some(LibFn::Malloc), &[x]);
             let (p, from_entry, from_loop) = (fx.fresh(), fx.fresh(), fx.fresh());
             let mut src = Instruction::phi_source(from_entry, first, ptr, Bits::new(64));
-            src.phi_list = vec![(body, p)];
+            *src.phi_list_mut() = vec![(body, p)];
             fx.push(0, src);
             fx.push(0, Instruction::br(body));
             let mut phi = Instruction::new(Opcode::Phi)
                 .with_target(p)
                 .with_type_and_size(ptr, Bits::new(64));
-            phi.phi_list = vec![(entry, from_entry), (body, from_loop)];
+            *phi.phi_list_mut() = vec![(entry, from_entry), (body, from_loop)];
             fx.push(1, phi);
             let size = if in_the_loop {
                 let (k, one) = (fx.fresh(), fx.konst(1));
@@ -1641,14 +1642,14 @@ mod tests {
                 .with_type_and_size(ulong, Bits::new(64)),
             );
             let mut back = Instruction::phi_source(from_loop, next, ptr, Bits::new(64));
-            back.phi_list = vec![(body, p)];
+            *back.phi_list_mut() = vec![(body, p)];
             fx.push(1, back);
             let c = fx.unknown();
             fx.push(1, Instruction::cbr(c, body, exit));
-            fx.func.blocks[0].children = vec![body];
-            fx.func.blocks[1].children = vec![body, exit];
-            fx.func.blocks[1].parents = vec![entry, body];
-            fx.func.blocks[2].parents = vec![body];
+            fx.func.blocks[0].children = (vec![body]).into();
+            fx.func.blocks[1].children = (vec![body, exit]).into();
+            fx.func.blocks[1].parents = (vec![entry, body]).into();
+            fx.func.blocks[2].parents = (vec![body]).into();
             let want = if in_the_loop { u64::MAX } else { 7 };
             assert_eq!(fx.computed(t, true, &[(x, 7), (y, 9)]), Some(want));
         }

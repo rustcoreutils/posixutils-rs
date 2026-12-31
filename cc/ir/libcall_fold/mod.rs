@@ -193,7 +193,7 @@ impl<'a> CallSite<'a> {
 
     /// Whether nothing reads `insn`'s result.
     pub(crate) fn result_unused(&self, insn: &Instruction) -> bool {
-        let Some(t) = insn.target else {
+        let Some(t) = insn.target() else {
             return true;
         };
         let used = self.used.get_or_init(|| {
@@ -404,7 +404,7 @@ fn apply(func: &mut Function, ctx: &FoldCtx, sites: Vec<FoldSite>) {
 /// A call whose result is unused leaves nothing but what it writes, or
 /// (`Discard`) the call that does what it did.
 fn materialize(b: &mut Builder, ctx: &FoldCtx, call: &Instruction, folded: Folded) {
-    let result = call.target.zip(call.typ);
+    let result = call.target().zip(call.typ());
     match folded {
         Folded::Value(value) => {
             if let Some((target, typ)) = result {
@@ -613,7 +613,7 @@ pub(super) mod tests {
     pub(in crate::ir::libcall_fold) fn def(insns: &[Instruction], p: PseudoId) -> &Instruction {
         insns
             .iter()
-            .find(|i| i.target == Some(p))
+            .find(|i| i.target() == Some(p))
             .unwrap_or_else(|| panic!("nothing defines {p}"))
     }
 
@@ -634,7 +634,7 @@ pub(super) mod tests {
         assert!(!ops(&insns).contains(&Opcode::Call));
         let copy = def(&insns, r);
         assert_eq!(
-            (copy.op, copy.typ, copy.size.get()),
+            (copy.op, copy.typ(), copy.size.get()),
             (Opcode::Copy, Some(ulong), 64)
         );
         let set = def(&insns, copy.src[0]);
@@ -657,7 +657,7 @@ pub(super) mod tests {
         for (side, from) in sub.src.iter().zip([u, v]) {
             let zext = def(&insns, *side);
             assert_eq!(
-                (zext.op, zext.src_size.get(), zext.size.get()),
+                (zext.op, zext.src_size().get(), zext.size.get()),
                 (Opcode::Zext, 8, 32)
             );
             let load = def(&insns, zext.src[0]);
@@ -665,7 +665,7 @@ pub(super) mod tests {
                 (load.op, load.src[0], load.size.get()),
                 (Opcode::Load, from, 8)
             );
-            assert_eq!(load.typ, Some(fx.types.uchar_id));
+            assert_eq!(load.typ(), Some(fx.types.uchar_id));
         }
     }
 

@@ -968,7 +968,7 @@ fn clone_instruction(
         // for, which is a constant now that the call site is known.
         Opcode::VaArgPackLen => {
             let count = ctx.forwarded.vals.len() as i128;
-            let target = match insn.target.map(|t| ctx.remap_pseudo(t, callee_func)) {
+            let target = match insn.target().map(|t| ctx.remap_pseudo(t, callee_func)) {
                 Some(t) => t,
                 None => return Vec::new(),
             };
@@ -976,7 +976,7 @@ fn clone_instruction(
             // to be replaced rather than reused.
             ctx.const_pseudos.push(Pseudo::val(target, count));
             let typ = insn
-                .typ
+                .typ()
                 .expect("the linearizer types every va_arg_pack_len as int");
             vec![Instruction::set_val(target, typ, insn.size)]
         }
@@ -995,9 +995,9 @@ fn clone_instruction(
             debug_assert_eq!(insn.src.len(), 1, "SymAddr should have exactly one source");
             let remapped_src = ctx.remap_pseudo(insn.src[0], callee_func);
             let mut copy_insn = Instruction::new(Opcode::Copy);
-            copy_insn.target = insn.target.map(|t| ctx.remap_pseudo(t, callee_func));
-            copy_insn.src = vec![remapped_src];
-            copy_insn.typ = insn.typ;
+            copy_insn.set_target(insn.target().map(|t| ctx.remap_pseudo(t, callee_func)));
+            copy_insn.src = super::SmallOps::from([remapped_src]);
+            copy_insn.set_typ(insn.typ());
             copy_insn.size = insn.size;
             copy_insn.pos = insn.pos;
             vec![copy_insn]
@@ -1086,11 +1086,11 @@ fn clone_ret(
                 });
                 let low_typ = types
                     .unsigned_of_size(8)
-                    .or(insn.typ)
+                    .or(insn.typ())
                     .unwrap_or(types.ulong_id);
                 let high_typ = types
                     .unsigned_of_size(high_bits.bytes_exact() as usize)
-                    .or(insn.typ)
+                    .or(insn.typ())
                     .unwrap_or(types.ulong_id);
 
                 let mut store_low =
@@ -1107,7 +1107,7 @@ fn clone_ret(
                 // return value; copy its bytes into the caller's result local
                 // (`__2reg` / `__cret`) using real integer chunk types.
                 let src_addr = ctx.remap_pseudo(*ret_val, callee_func);
-                let fallback_typ = insn.typ.unwrap_or(types.ulong_id);
+                let fallback_typ = insn.typ().unwrap_or(types.ulong_id);
                 let copy = memexpand::chunk_copy(
                     src_addr,
                     target,
@@ -1144,16 +1144,16 @@ fn clone_ret(
                 ctx.ret_pseudos
                     .push(Pseudo::phi(phisrc_target, phisrc_target.0));
 
-                let typ = insn.typ.unwrap_or(TypeId::INVALID);
+                let typ = insn.typ().unwrap_or(TypeId::INVALID);
                 let mut phisrc =
                     Instruction::phi_source(phisrc_target, remapped_val, typ, insn.size);
-                phisrc.phi_list = vec![(ctx.return_continuation_bb, target)];
+                *phisrc.phi_list_mut() = vec![(ctx.return_continuation_bb, target)];
                 phisrc.pos = insn.pos;
                 result.push(phisrc);
 
                 ctx.ret_arms.push((pred_bb_in_caller, phisrc_target));
                 if ctx.ret_typ.is_none() {
-                    ctx.ret_typ = insn.typ;
+                    ctx.ret_typ = insn.typ();
                     ctx.ret_size = insn.size;
                 }
             }
@@ -1162,7 +1162,7 @@ fn clone_ret(
 
     // Branch to continuation
     let mut br_insn = Instruction::new(Opcode::Br);
-    br_insn.bb_true = Some(ctx.return_continuation_bb);
+    br_insn.set_bb_true(Some(ctx.return_continuation_bb));
     result.push(br_insn);
 
     result
@@ -1249,7 +1249,7 @@ fn split_caller_at_call(
     let after_call_insns: Vec<Instruction> = call_bb.insns.drain((call_insn_idx + 1)..).collect();
     call_bb.insns[call_insn_idx] = {
         let mut br = Instruction::new(Opcode::Br);
-        br.bb_true = Some(inlined_entry);
+        br.set_bb_true(Some(inlined_entry));
         br
     };
     let mut continuation_bb = BasicBlock::new(continuation_bb_id);
@@ -1304,7 +1304,7 @@ fn inline_call_site(
         caller.fp_rounding = callee.fp_rounding;
     }
     let call_args = call_insn.src.clone();
-    let return_target = call_insn.target;
+    let return_target = call_insn.target();
     let landing_pad = call_insn.extra().landing_pad;
     let forwarded = forwarded_args(call_insn, callee);
     let call_bb_id = call_bb.id;
@@ -1314,7 +1314,7 @@ fn inline_call_site(
     let mut ctx = InlineContext::new(
         caller,
         callee,
-        call_args,
+        call_args.to_vec(),
         forwarded,
         return_target,
         inline_id,
@@ -1501,7 +1501,7 @@ fn alloca_stack_mark(ctx: &mut InlineContext, callee: &Function) -> Option<Stack
         .iter()
         .flat_map(|b| &b.insns)
         .find(|i| i.op == Opcode::Alloca)?;
-    let typ = alloca.typ?;
+    let typ = alloca.typ()?;
     Some(StackMark {
         pseudo: ctx.alloc_pseudo_id(),
         typ,
@@ -1570,7 +1570,7 @@ fn build_return_phi(ctx: &InlineContext, continuation_bb: &mut BasicBlock) {
     }
     let typ = ctx.ret_typ.unwrap_or(TypeId::INVALID);
     let mut phi = Instruction::phi(target, typ, ctx.ret_size);
-    phi.phi_list = ctx.ret_arms.clone();
+    *phi.phi_list_mut() = ctx.ret_arms.clone();
     continuation_bb.insns.insert(0, phi);
 }
 
@@ -2227,7 +2227,7 @@ mod tests {
 
         // Return constant
         let mut ret = Instruction::new(Opcode::Ret);
-        ret.src = vec![PseudoId(0)];
+        ret.src = (vec![PseudoId(0)]).into();
         bb.insns.push(ret);
 
         func.add_block(bb);
@@ -2708,7 +2708,7 @@ mod tests {
         let mut handler_bb = BasicBlock::new(BasicBlockId(0));
         handler_bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret = Instruction::new(Opcode::Ret);
-        ret.src = vec![PseudoId(0)];
+        ret.src = (vec![PseudoId(0)]).into();
         handler_bb.insns.push(ret);
         handler.add_block(handler_bb);
         handler.entry = BasicBlockId(0);
@@ -2735,7 +2735,7 @@ mod tests {
         main_func.add_pseudo(Pseudo::reg(PseudoId(2), 2));
 
         let mut ret_main = Instruction::new(Opcode::Ret);
-        ret_main.src = vec![PseudoId(0)];
+        ret_main.src = (vec![PseudoId(0)]).into();
         main_bb.insns.push(ret_main);
         main_func.add_block(main_bb);
         main_func.entry = BasicBlockId(0);
@@ -3172,7 +3172,7 @@ mod tests {
         let mut callback_bb = BasicBlock::new(BasicBlockId(0));
         callback_bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret = Instruction::new(Opcode::Ret);
-        ret.src = vec![PseudoId(0)];
+        ret.src = (vec![PseudoId(0)]).into();
         callback_bb.insns.push(ret);
         callback.add_block(callback_bb);
         callback.entry = BasicBlockId(0);
@@ -3187,7 +3187,7 @@ mod tests {
         let mut main_bb = BasicBlock::new(BasicBlockId(0));
         main_bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret_main = Instruction::new(Opcode::Ret);
-        ret_main.src = vec![PseudoId(0)];
+        ret_main.src = (vec![PseudoId(0)]).into();
         main_bb.insns.push(ret_main);
         main_func.add_block(main_bb);
         main_func.entry = BasicBlockId(0);
@@ -3230,7 +3230,7 @@ mod tests {
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret = Instruction::new(Opcode::Ret);
-        ret.src = vec![PseudoId(0)];
+        ret.src = (vec![PseudoId(0)]).into();
         bb.insns.push(ret);
         handler.add_block(bb);
         handler.entry = BasicBlockId(0);
@@ -3243,7 +3243,7 @@ mod tests {
         let mut main_bb = BasicBlock::new(BasicBlockId(0));
         main_bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret_main = Instruction::new(Opcode::Ret);
-        ret_main.src = vec![PseudoId(0)];
+        ret_main.src = (vec![PseudoId(0)]).into();
         main_bb.insns.push(ret_main);
         main_func.add_block(main_bb);
         main_func.entry = BasicBlockId(0);
@@ -3287,7 +3287,7 @@ mod tests {
         let mut bb = BasicBlock::new(BasicBlockId(0));
         bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret = Instruction::new(Opcode::Ret);
-        ret.src = vec![PseudoId(0)];
+        ret.src = (vec![PseudoId(0)]).into();
         bb.insns.push(ret);
         func.add_block(bb);
         func.entry = BasicBlockId(0);
@@ -3300,7 +3300,7 @@ mod tests {
         let mut main_bb = BasicBlock::new(BasicBlockId(0));
         main_bb.insns.push(Instruction::new(Opcode::Entry));
         let mut ret_main = Instruction::new(Opcode::Ret);
-        ret_main.src = vec![PseudoId(0)];
+        ret_main.src = (vec![PseudoId(0)]).into();
         main_bb.insns.push(ret_main);
         main_func.add_block(main_bb);
         main_func.entry = BasicBlockId(0);
@@ -3458,10 +3458,10 @@ mod tests {
             Some(BasicBlockId(3)),
             Bits::new(64),
         );
-        sw.typ = Some(types.ulong_id);
+        sw.set_typ(Some(types.ulong_id));
         let cbr = Instruction::cbr(PseudoId(0), BasicBlockId(1), BasicBlockId(2));
         let mut phi = Instruction::phi(PseudoId(1), types.int_id, Bits::new(32));
-        phi.phi_list = vec![
+        *phi.phi_list_mut() = vec![
             (BasicBlockId(1), PseudoId(0)),
             (BasicBlockId(2), PseudoId(0)),
         ];
@@ -3489,15 +3489,15 @@ mod tests {
             expected.for_each_block_mut(|b| *b = ctx.bb_map[b]);
             assert_eq!(format!("{new:?}"), format!("{expected:?}"));
             assert_eq!(
-                (new.op, new.size, new.typ, new.pos),
-                (insn.op, insn.size, insn.typ, pos),
+                (new.op, new.size, new.typ(), new.pos),
+                (insn.op, insn.size, insn.typ(), pos),
                 "{:?} keeps its width, type and position",
                 insn.op
             );
             assert!(
                 new.control_targets()
                     .iter()
-                    .chain(new.phi_list.iter().map(|(b, _)| b))
+                    .chain(new.phi_list().iter().map(|(b, _)| b))
                     .all(|b| b.0 >= 5),
                 "{:?} names only the cloned blocks: {new:?}",
                 insn.op
@@ -3515,11 +3515,11 @@ mod tests {
         let mut entry = BasicBlock::new(BasicBlockId(0));
         entry.insns.push(Instruction::new(Opcode::Entry));
         entry.insns.push(Instruction::br(BasicBlockId(1)));
-        entry.children = vec![BasicBlockId(1)];
+        entry.children = (vec![BasicBlockId(1)]).into();
         callee.add_block(entry);
         let mut lab = BasicBlock::new(BasicBlockId(1));
         lab.addr_taken = true;
-        lab.parents = vec![BasicBlockId(0)];
+        lab.parents = (vec![BasicBlockId(0)]).into();
         lab.insns.push(Instruction::sym_addr(
             PseudoId(1),
             PseudoId(0),
@@ -3606,7 +3606,7 @@ mod tests {
             .iter()
             .flat_map(|b| b.insns.iter())
             .filter(|i| matches!(i.op, Opcode::Load | Opcode::Store))
-            .map(|i| (i.op, i.offset, i.size.get()))
+            .map(|i| (i.op, i.offset(), i.size.get()))
             .collect();
         assert_eq!(
             moves,
@@ -3740,7 +3740,7 @@ mod tests {
             let moves: Vec<(Opcode, i64, u32)> = insns
                 .iter()
                 .filter(|i| matches!(i.op, Opcode::Load | Opcode::Store))
-                .map(|i| (i.op, i.offset, i.size.get()))
+                .map(|i| (i.op, i.offset(), i.size.get()))
                 .collect();
             assert_eq!(moves, want, "{what}");
 
@@ -3989,7 +3989,7 @@ int caller(void) { return lib() + attr() + plain(); }
         // %1 = phisrc %0, back-pointer → (bb5, %2)
         let mut phisrc =
             Instruction::phi_source(PseudoId(1), PseudoId(0), types.int_id, Bits::new(32));
-        phisrc.phi_list = vec![(BasicBlockId(5), PseudoId(2))];
+        *phisrc.phi_list_mut() = vec![(BasicBlockId(5), PseudoId(2))];
 
         let cloned = clone_instruction(&mut ctx, &phisrc, &callee, &types);
 
@@ -4001,7 +4001,7 @@ int caller(void) { return lib() + attr() + plain(); }
         assert_eq!(cloned_insn.op, Opcode::PhiSource);
 
         // Verify target was remapped (should differ from original)
-        let new_target = cloned_insn.target.expect("PhiSource should have target");
+        let new_target = cloned_insn.target().expect("PhiSource should have target");
         assert_ne!(new_target, PseudoId(1), "target should be remapped");
 
         // Verify src was remapped
@@ -4010,7 +4010,7 @@ int caller(void) { return lib() + attr() + plain(); }
         assert_ne!(new_src, PseudoId(0), "src should be remapped");
 
         // Verify phi_list back-pointer was remapped (both bb and pseudo)
-        assert_eq!(cloned_insn.phi_list.len(), 1);
+        assert_eq!(cloned_insn.phi_list().len(), 1);
         let (new_bb, new_pseudo) = cloned_insn.phi_source_dest().expect("a back-pointer");
         assert_ne!(new_bb, BasicBlockId(5), "phi_list bb should be remapped");
         assert_ne!(
@@ -4020,7 +4020,7 @@ int caller(void) { return lib() + attr() + plain(); }
         );
 
         // Verify type and size preserved
-        assert_eq!(cloned_insn.typ, Some(types.int_id));
+        assert_eq!(cloned_insn.typ(), Some(types.int_id));
         assert_eq!(cloned_insn.size, Bits::new(32));
     }
 
@@ -4244,11 +4244,11 @@ int caller(int n, int a, int b) {
             .iter()
             .find(|i| i.op == Opcode::Phi)
             .expect("the return value joins at a phi");
-        let mut along: Vec<_> = phi.phi_list.iter().map(|(b, _)| *b).collect();
+        let mut along: Vec<_> = phi.phi_list().iter().map(|(b, _)| *b).collect();
         let mut preds = cont.parents.clone();
         along.sort();
         preds.sort();
-        assert_eq!(along, preds);
+        assert_eq!(along.as_slice(), preds.as_slice());
     }
 
     /// Bottom-up inlining with fresh post-inline callee sizes prevents

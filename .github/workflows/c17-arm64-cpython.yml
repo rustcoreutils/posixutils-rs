@@ -1,0 +1,103 @@
+name: c17 arm64 CPython qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_package:
+        description: 'Run full Debian python3.13 package build before targeted debug gates'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-cpython-debug:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Host info
+        run: |
+          uname -a
+          nproc
+          rustc --version
+          git rev-parse HEAD
+
+      - name: Build release c17
+        run: nice cargo build --locked --release -p posixutils-cc --bin c17
+
+      - name: Run pinned Debian python3.13 on native arm64
+        env:
+          FULL_PACKAGE: ${{ inputs.full_package }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cp cc/scripts/debian/* "$work/"
+          grep '^python3\.13=' cc/scripts/debian/sources > "$work/sources"
+          cp target/release/c17 "$work/compiler"
+          chmod 777 "$work"
+
+          image=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+          id=$(docker run --rm --init -d \
+            --cap-add=SYS_PTRACE \
+            --security-opt seccomp=unconfined \
+            -v "$work:/work" \
+            "$image" sleep infinity)
+          trap 'docker stop "$id" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+
+          docker exec "$id" nice /work/prepare
+          docker exec "$id" env DEBIAN_FRONTEND=noninteractive \
+            apt-get -y --no-install-recommends install gdb
+
+          if [[ "$FULL_PACKAGE" == "true" ]]; then
+            docker exec -u builder -e C17_QEMU=0 -e JOBS="$(nproc)" "$id" \
+              nice /work/build python3.13 c17 > "$work/python3.13-c17.log" 2>&1 || {
+                tail -n 120 "$work/python3.13-c17.log"
+                exit 1
+              }
+            echo "=== Package build summary ==="
+            grep -E "Total duration:|== Tests result:|tests OK|tests failed|C compile commands:" \
+              "$work/python3.13-c17.log" || true
+          else
+            docker exec -u builder "$id" bash -euo pipefail -c '
+              cd /work
+              mkdir -p python3.13-c17/bin
+              dsc=(src/python3.13_*.dsc)
+              dpkg-source --no-check -x "${dsc[0]}" python3.13-c17/tree
+              multi=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+              for cmd in as host gcc cc "$multi-gcc" gcc-14 "$multi-gcc-14" c17; do
+                ln -s /work/tool "python3.13-c17/bin/$cmd"
+              done
+              cd python3.13-c17/tree
+              export PATH=/work/python3.13-c17/bin:$PATH
+              export CC=c17 C17_MODE=c17 C17_HOST_CC=/work/python3.13-c17/bin/host
+              export C17_TRACE=/work/python3.13-c17/tools
+              export DEB_BUILD_OPTIONS="parallel=$(nproc) nopgo nolto"
+              debian/rules stamps/stamp-build-debug
+            '
+          fi
+
+          echo "=== Native arm64 debug GDB pretty-printer suite ==="
+          docker exec -u builder "$id" bash -euo pipefail -c '
+            cd /work/python3.13-c17/tree/build-debug
+            ./python -m test -v -u cpu test_gdb
+          '
+
+          echo "=== Native arm64 original-deadline process pool timeout tests ==="
+          docker exec -u builder "$id" bash -euo pipefail -c '
+            cd /work/python3.13-c17/tree/build-debug
+            ./python -m unittest -v \
+              test.test_concurrent_futures.test_process_pool.ProcessPoolForkserverProcessPoolExecutorTest.test_map_timeout \
+              test.test_concurrent_futures.test_process_pool.ProcessPoolSpawnProcessPoolExecutorTest.test_map_timeout
+          '
+
+          echo "=== Native arm64 original-deadline multiprocessing spawn wait test ==="
+          docker exec -u builder "$id" bash -euo pipefail -c '
+            cd /work/python3.13-c17/tree/build-debug
+            ./python -m unittest -v \
+              test.test_multiprocessing_spawn.test_misc.TestWait.test_wait_integer
+          '

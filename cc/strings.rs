@@ -22,6 +22,11 @@
 //
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic unique ID generator for `StringTable` instances so caches keyed
+/// on `StringId` values can detect if a different table is supplied.
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 // StringId - Unique identifier for interned strings
 
@@ -113,6 +118,8 @@ fn bucket_count_for(capacity: usize) -> usize {
 /// hash table (`buckets`) for O(1) deduplication and zero per-string heap
 /// allocations.
 pub struct StringTable {
+    /// Unique instance ID used by token caches to verify `StringId` compatibility.
+    id: u64,
     /// Whether ordinary C17 identifiers are protected from extension keywords.
     pub(crate) strict: bool,
     /// Contiguous UTF-8 storage for all interned strings.
@@ -147,6 +154,7 @@ impl StringTable {
         let min_slots = capacity.max(crate::kw::KEYWORD_STRINGS.len() + 1);
         let num_buckets = bucket_count_for(min_slots);
         let mut table = Self {
+            id: NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             strict,
             data: String::with_capacity(min_slots.saturating_mul(AVG_STRING_BYTES)),
             spans: Vec::with_capacity(min_slots),
@@ -294,6 +302,11 @@ impl StringTable {
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Unique ID of this string table instance.
+    pub(crate) fn table_id(&self) -> u64 {
+        self.id
     }
 }
 

@@ -81,6 +81,15 @@ pub(crate) fn run(func: &mut Function, types: &TypeTable, mi: &ModuleInfo) -> bo
     if func.blocks.is_empty() {
         return false;
     }
+    let has_ordinary_load = func.blocks.iter().any(|bb| {
+        bb.insns
+            .iter()
+            .any(|i| i.op == Opcode::Load && !i.is_volatile_access())
+    });
+    if !has_ordinary_load {
+        return false;
+    }
+    func.ensure_domtree();
     let am = AddrMap::build(func);
     let oracle = MemOracle::new(func, types, mi, &am);
 
@@ -150,12 +159,12 @@ pub(crate) struct MemOracle<'a> {
     am: &'a AddrMap,
     /// `None` inside when escape analysis gave up on the function: nothing
     /// in it may be forwarded.
-    paths: OnceCell<Option<Paths>>,
+    paths: OnceCell<Option<Paths<'a>>>,
 }
 
 /// What the walk needs to know about the function's control flow and about
 /// which locals a callee can reach.
-struct Paths {
+struct Paths<'a> {
     esc: EscapeInfo,
     /// What each instruction touches, by `(block, index)`, computed once:
     /// the walk asks it of every instruction between a definition and a use,
@@ -164,7 +173,7 @@ struct Paths {
     /// Cached [`MemLoc`] for `Load`/`Store` instructions, computed once so
     /// backward scans never re-run `AddrMap::location_of`.
     locs: Vec<Vec<Option<MemLoc>>>,
-    dom: DomTree,
+    dom: std::borrow::Cow<'a, DomTree>,
     /// Block-index adjacency lists (dense `0..blocks.len()`), avoiding
     /// `HashMap`/`HashSet` lookups and successor clones per query (OPTM-3).
     preds: Vec<Vec<usize>>,
@@ -219,7 +228,7 @@ impl<'a> MemOracle<'a> {
         }
     }
 
-    fn paths(&self) -> Option<&Paths> {
+    fn paths(&self) -> Option<&Paths<'a>> {
         self.paths
             .get_or_init(|| {
                 let esc = EscapeInfo::analyze(self.func, self.types);
@@ -271,11 +280,15 @@ impl<'a> MemOracle<'a> {
                 };
                 let preds = to_indices(&pred_map);
                 let succs = to_indices(&succ_map);
+                let dom = match self.func.cached_domtree() {
+                    Some(d) => std::borrow::Cow::Borrowed(d),
+                    None => std::borrow::Cow::Owned(domtree_build(self.func)),
+                };
                 Some(Paths {
                     esc,
                     access,
                     locs,
-                    dom: domtree_build(self.func),
+                    dom,
                     preds,
                     succs,
                     scratch: RefCell::new(ReachScratch::new(n)),

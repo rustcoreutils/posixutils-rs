@@ -1003,7 +1003,27 @@ impl<'a> Walk<'a> {
             && !self.func.blocks.is_empty()
             && !self.func.blocks.iter().any(|b| b.addr_taken)
         {
-            let dom = domtree_build(self.func);
+            let owned_dom;
+            let dom = match self.func.cached_domtree() {
+                Some(cached) => {
+                    if cfg!(debug_assertions)
+                        || std::env::var_os("C17_VERIFY_IR_EACH")
+                            .is_some_and(|v| !v.is_empty() && v != "0")
+                    {
+                        let fresh = domtree_build(self.func);
+                        assert_eq!(
+                            cached, &fresh,
+                            "stale cached DomTree in {}: CFG changed without bumping cfg_epoch",
+                            self.func.name
+                        );
+                    }
+                    cached
+                }
+                None => {
+                    owned_dom = domtree_build(self.func);
+                    &owned_dom
+                }
+            };
             for bb in &self.func.blocks {
                 if bb.id != self.func.entry && dom.idom(bb.id).is_none() {
                     continue;

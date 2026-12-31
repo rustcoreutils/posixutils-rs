@@ -2631,19 +2631,20 @@ pub fn compute_block_loop_depths(func: &Function) -> Vec<u32> {
     if n == 0 {
         return depths;
     }
-    let dom = crate::ir::dominate::domtree_build(func);
-    let bb_idx: HashMap<BasicBlockId, usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
+    let owned_dom;
+    let dom = match func.cached_domtree() {
+        Some(d) => d,
+        None => {
+            owned_dom = crate::ir::dominate::domtree_build(func);
+            &owned_dom
+        }
+    };
 
     let mut latches_by_header: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (b_idx, block) in func.blocks.iter().enumerate() {
         for &child_id in &block.children {
             if dom.dominates(child_id, block.id) {
-                if let Some(&h_idx) = bb_idx.get(&child_id) {
+                if let Some(h_idx) = func.block_index(child_id) {
                     latches_by_header.entry(h_idx).or_default().push(b_idx);
                 }
             }
@@ -2666,7 +2667,7 @@ pub fn compute_block_loop_depths(func: &Function) -> Vec<u32> {
         }
         while let Some(cur) = work.pop() {
             for &parent_id in &func.blocks[cur].parents {
-                if let Some(&p_idx) = bb_idx.get(&parent_id) {
+                if let Some(p_idx) = func.block_index(parent_id) {
                     if !in_loop[p_idx] {
                         in_loop[p_idx] = true;
                         depths[p_idx] += 1;

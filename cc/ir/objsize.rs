@@ -420,7 +420,10 @@ impl WalkCtx<'_, '_> {
 
     /// Whether block `a` dominates block `b`, by their indices.
     fn dominates(&self, a: usize, b: usize) -> bool {
-        let dom = self.dom.get_or_init(|| domtree_build(self.func));
+        let dom = self
+            .func
+            .cached_domtree()
+            .unwrap_or_else(|| self.dom.get_or_init(|| domtree_build(self.func)));
         dom.dominates(self.func.blocks[a].id, self.func.blocks[b].id)
     }
 

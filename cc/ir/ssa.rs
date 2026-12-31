@@ -700,7 +700,11 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
         aliases_by_sym.entry(sym).or_default().push(alias);
     }
 
-    let dom = domtree_build(func);
+    let dom_epoch = func.cfg_epoch();
+    let dom = func
+        .cached_domtree()
+        .cloned()
+        .unwrap_or_else(|| domtree_build(func));
     let mut converter = SsaConverter::new(func, dom);
 
     for (name, sym, var_info) in candidates {
@@ -732,6 +736,8 @@ pub fn promote_after_inlining(func: &mut Function, types: &TypeTable) -> bool {
     remove_dead_stores(converter.func, &dead_stores);
     converter.func.remove_nops();
     converter.func.form = super::IrForm::Ssa;
+    let dom = converter.dom;
+    converter.func.store_domtree(dom_epoch, dom);
     true
 }
 
@@ -760,7 +766,11 @@ fn convert_impl(
 
     // Phase 0: Build the dominator tree, and from it every block's dominance
     // frontier, once for the function (`SsaConverter::new`).
-    let dom = domtree_build(func);
+    let dom_epoch = func.cfg_epoch();
+    let dom = func
+        .cached_domtree()
+        .cloned()
+        .unwrap_or_else(|| domtree_build(func));
     let mut converter = SsaConverter::new(func, dom);
 
     // Phase 1: Analyze variables and insert phi nodes. Process local
@@ -805,6 +815,8 @@ fn convert_impl(
     remove_dead_stores(converter.func, &dead_stores);
 
     converter.func.form = super::IrForm::Ssa;
+    let dom = converter.dom;
+    converter.func.store_domtree(dom_epoch, dom);
 
     #[cfg(test)]
     {

@@ -253,15 +253,21 @@ impl Function {
     /// Record the edge `from` -> `to`. The instructions of `from` must already
     /// name it; this updates the cache.
     pub fn add_edge(&mut self, from: BasicBlockId, to: BasicBlockId) {
+        let mut changed = false;
         if let Some(b) = self.get_block_mut(from) {
             if !b.children.contains(&to) {
                 b.children.push(to);
+                changed = true;
             }
         }
         if let Some(b) = self.get_block_mut(to) {
             if !b.parents.contains(&from) {
                 b.parents.push(from);
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
     }
 
@@ -276,6 +282,9 @@ impl Function {
             .get_block_mut(from)
             .map(|b| std::mem::take(&mut b.children))
             .unwrap_or_default();
+        if moved.is_empty() {
+            return;
+        }
         for &c in &moved {
             if let Some(b) = self.get_block_mut(c) {
                 b.rename_predecessor(from, to);
@@ -285,6 +294,7 @@ impl Function {
             debug_assert!(b.children.is_empty(), "{to} already has successors");
             b.children = moved;
         }
+        self.bump_cfg_epoch();
     }
 
     /// Give every call in `blocks` that may throw and has no landing pad the
@@ -340,8 +350,11 @@ impl Function {
     /// in `from` that supplied that operand -- left behind, phi elimination
     /// would still turn it into a copy into the phi's target.
     pub fn remove_edge(&mut self, from: BasicBlockId, to: BasicBlockId) {
+        let mut changed = false;
         if let Some(b) = self.get_block_mut(from) {
+            let before = b.children.len();
             b.children.retain(|c| *c != to);
+            changed |= b.children.len() != before;
             for insn in &mut b.insns {
                 if insn
                     .phi_source_dest()
@@ -352,12 +365,17 @@ impl Function {
             }
         }
         if let Some(b) = self.get_block_mut(to) {
+            let before = b.parents.len();
             b.parents.retain(|p| *p != from);
+            changed |= b.parents.len() != before;
             for insn in &mut b.insns {
                 if insn.op == Opcode::Phi {
                     insn.phi_list.retain(|(p, _)| *p != from);
                 }
             }
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
     }
 
@@ -631,6 +649,9 @@ impl Function {
                 super::propagate::retarget_terminator(self, b, to);
             }
             changed = true;
+        }
+        if changed {
+            self.bump_cfg_epoch();
         }
         changed
     }

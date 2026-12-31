@@ -3627,11 +3627,18 @@ pub struct Function {
     pub sret: Option<PseudoId>,
     /// Which structural phase this function's IR is currently in.
     pub form: IrForm,
-    /// Block ID -> index in `blocks` vec (O(1) lookup)
-    block_idx: HashMap<BasicBlockId, usize>,
-    /// Pseudo ID -> index in `pseudos` vec (O(1) lookup)
-    pseudo_idx: HashMap<PseudoId, usize>,
+    /// Block ID -> index in `blocks` vec (dense O(1) lookup, `u32::MAX` = absent).
+    block_idx: Vec<u32>,
+    /// Pseudo ID -> index in `pseudos` vec (dense O(1) lookup, `u32::MAX` = absent).
+    pseudo_idx: Vec<u32>,
+    /// Monotonic counter incremented on every CFG structure mutation.
+    cfg_epoch: u64,
+    /// Lazily populated dominator tree paired with the `cfg_epoch` it was built for.
+    dom_cache: Option<(u64, dominate::DomTree)>,
 }
+
+/// Sentinel for an absent slot in dense ID-to-index tables.
+const ABSENT_IDX: u32 = u32::MAX;
 
 impl Default for Function {
     fn default() -> Self {
@@ -3679,8 +3686,10 @@ impl Default for Function {
             ret_is_address: false,
             sret: None,
             form: IrForm::Ssa,
-            block_idx: HashMap::new(),
-            pseudo_idx: HashMap::new(),
+            block_idx: Vec::new(),
+            pseudo_idx: Vec::new(),
+            cfg_epoch: 1,
+            dom_cache: None,
         }
     }
 }
@@ -3723,35 +3732,99 @@ impl Function {
         self.params.push((name.into(), typ));
     }
 
+    /// Record a CFG mutation and drop any cached dominator tree.
+    #[inline]
+    pub fn bump_cfg_epoch(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+        if self.cfg_epoch == 0 {
+            self.cfg_epoch = 1;
+        }
+        self.dom_cache = None;
+    }
+
+    /// Current CFG epoch counter.
+    #[inline]
+    pub fn cfg_epoch(&self) -> u64 {
+        self.cfg_epoch
+    }
+
+    /// Return the cached dominator tree if it matches the current `cfg_epoch`.
+    #[inline]
+    pub fn cached_domtree(&self) -> Option<&dominate::DomTree> {
+        self.dom_cache
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == self.cfg_epoch)
+            .map(|(_, dom)| dom)
+    }
+
+    /// Build (if stale or absent) and return the cached dominator tree.
+    pub fn ensure_domtree(&mut self) -> &dominate::DomTree {
+        let stale = self
+            .dom_cache
+            .as_ref()
+            .is_none_or(|(epoch, _)| *epoch != self.cfg_epoch);
+        if stale {
+            let dom = dominate::domtree_build(self);
+            self.dom_cache = Some((self.cfg_epoch, dom));
+        }
+        &self.dom_cache.as_ref().expect("domtree cache populated").1
+    }
+
+    /// Store a dominator tree built at `epoch`, if the CFG has not moved since.
+    pub(crate) fn store_domtree(&mut self, epoch: u64, dom: dominate::DomTree) {
+        if epoch == self.cfg_epoch {
+            self.dom_cache = Some((epoch, dom));
+        }
+    }
+
+    #[inline]
+    fn set_dense_idx(table: &mut Vec<u32>, raw_id: u32, idx: usize) {
+        let id = raw_id as usize;
+        if id >= table.len() {
+            table.resize(id + 1, ABSENT_IDX);
+        }
+        table[id] = u32::try_from(idx).expect("IR table index exceeds u32::MAX");
+    }
+
+    #[inline]
+    fn get_dense_idx(table: &[u32], raw_id: u32) -> Option<usize> {
+        table
+            .get(raw_id as usize)
+            .copied()
+            .filter(|&i| i != ABSENT_IDX)
+            .map(|i| i as usize)
+    }
+
     /// Add a basic block
     pub fn add_block(&mut self, block: BasicBlock) {
         let idx = self.blocks.len();
-        self.block_idx.insert(block.id, idx);
+        Self::set_dense_idx(&mut self.block_idx, block.id.0, idx);
         self.blocks.push(block);
+        self.bump_cfg_epoch();
     }
 
     /// Where `id` sits in `blocks`.
     ///
     /// For a pass that needs the *index* rather than the block -- to index
     /// `blocks` again later, or to avoid re-borrowing. Answered from the same
-    /// map `get_block` uses, so a linear scan is never the right way to find
-    /// one: a pass that scans per edge is quadratic on a large function.
+    /// dense table `get_block` uses, so a linear scan is never the right way
+    /// to find one: a pass that scans per edge is quadratic on a large function.
+    #[inline]
     pub fn block_index(&self, id: BasicBlockId) -> Option<usize> {
-        self.block_idx.get(&id).copied()
+        Self::get_dense_idx(&self.block_idx, id.0)
     }
 
     /// Get a block by ID
+    #[inline]
     pub fn get_block(&self, id: BasicBlockId) -> Option<&BasicBlock> {
-        self.block_idx
-            .get(&id)
-            .and_then(|&idx| self.blocks.get(idx))
+        self.block_index(id).and_then(|idx| self.blocks.get(idx))
     }
 
     /// Get a mutable block by ID
+    #[inline]
     pub fn get_block_mut(&mut self, id: BasicBlockId) -> Option<&mut BasicBlock> {
-        self.block_idx
-            .get(&id)
-            .and_then(|&idx| self.blocks.get_mut(idx))
+        self.block_index(id)
+            .and_then(|idx| self.blocks.get_mut(idx))
     }
 
     /// Drop every `Nop`: they hold nothing (`Instruction::kill` resets the
@@ -3765,13 +3838,14 @@ impl Function {
     /// Add a pseudo for tracking
     pub fn add_pseudo(&mut self, pseudo: Pseudo) {
         let idx = self.pseudos.len();
-        self.pseudo_idx.insert(pseudo.id, idx);
+        Self::set_dense_idx(&mut self.pseudo_idx, pseudo.id.0, idx);
         self.pseudos.push(pseudo);
     }
 
     /// Is a pseudo with this id registered?
+    #[inline]
     pub fn has_pseudo(&self, id: PseudoId) -> bool {
-        self.pseudo_idx.contains_key(&id)
+        Self::get_dense_idx(&self.pseudo_idx, id.0).is_some()
     }
 
     /// Register `pseudo`, overwriting any pseudo with the same id where it
@@ -3780,18 +3854,24 @@ impl Function {
     /// Removing the old one and appending the new one shifted every later
     /// pseudo down a position under an index nobody rebuilt.
     pub fn replace_pseudo(&mut self, pseudo: Pseudo) {
-        match self.pseudo_idx.get(&pseudo.id) {
-            Some(&idx) => self.pseudos[idx] = pseudo,
+        match Self::get_dense_idx(&self.pseudo_idx, pseudo.id.0) {
+            Some(idx) => self.pseudos[idx] = pseudo,
             None => self.add_pseudo(pseudo),
         }
     }
 
     /// Rebuild block index after bulk mutation of `self.blocks`
     pub fn rebuild_block_idx(&mut self) {
+        let max_id = self.blocks.iter().map(|b| b.id.0).max();
         self.block_idx.clear();
-        for (idx, block) in self.blocks.iter().enumerate() {
-            self.block_idx.insert(block.id, idx);
+        if let Some(max) = max_id {
+            self.block_idx.resize(max as usize + 1, ABSENT_IDX);
+            for (idx, block) in self.blocks.iter().enumerate() {
+                self.block_idx[block.id.0 as usize] =
+                    u32::try_from(idx).expect("block index exceeds u32::MAX");
+            }
         }
+        self.bump_cfg_epoch();
     }
 
     /// Rebuild the pseudo index after bulk mutation of `self.pseudos`.
@@ -3799,9 +3879,14 @@ impl Function {
     /// `pseudo_idx` maps an id to a *position*, so removing any element
     /// invalidates every later entry, not just the removed one.
     pub fn rebuild_pseudo_idx(&mut self) {
+        let max_id = self.pseudos.iter().map(|p| p.id.0).max();
         self.pseudo_idx.clear();
-        for (idx, pseudo) in self.pseudos.iter().enumerate() {
-            self.pseudo_idx.insert(pseudo.id, idx);
+        if let Some(max) = max_id {
+            self.pseudo_idx.resize(max as usize + 1, ABSENT_IDX);
+            for (idx, pseudo) in self.pseudos.iter().enumerate() {
+                self.pseudo_idx[pseudo.id.0 as usize] =
+                    u32::try_from(idx).expect("pseudo index exceeds u32::MAX");
+            }
         }
     }
 
@@ -4015,7 +4100,7 @@ impl Function {
             ConstValue::Int(v) => PseudoKind::Val(v),
             ConstValue::Float(v) => PseudoKind::FVal(v),
         };
-        match self.pseudo_idx.get(&id).copied() {
+        match Self::get_dense_idx(&self.pseudo_idx, id.0) {
             Some(idx) => match self.pseudos.get_mut(idx) {
                 Some(p) => p.kind = kind,
                 None => return false,
@@ -4039,10 +4124,9 @@ impl Function {
     }
 
     /// Get a pseudo by its ID
+    #[inline]
     pub fn get_pseudo(&self, id: PseudoId) -> Option<&Pseudo> {
-        self.pseudo_idx
-            .get(&id)
-            .and_then(|&idx| self.pseudos.get(idx))
+        Self::get_dense_idx(&self.pseudo_idx, id.0).and_then(|idx| self.pseudos.get(idx))
     }
 
     /// Get the constant integer value of a pseudo, if it is a Val.

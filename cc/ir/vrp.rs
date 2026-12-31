@@ -85,6 +85,7 @@ impl Lattice for RVal {
 
 /// Run value-range propagation over `func`, returning whether it changed.
 pub fn run(func: &mut Function) -> bool {
+    func.ensure_domtree();
     Solver::new(func).run(func)
 }
 
@@ -158,7 +159,14 @@ impl Solver {
             }
         }
         let preds = func.predecessor_map();
-        let dom = domtree_build(func);
+        let owned_dom;
+        let dom = match func.cached_domtree() {
+            Some(d) => d,
+            None => {
+                owned_dom = domtree_build(func);
+                &owned_dom
+            }
+        };
         let addr_taken: HashSet<BasicBlockId> = func
             .blocks
             .iter()
@@ -166,7 +174,7 @@ impl Solver {
             .map(|b| b.id)
             .collect();
         let has_addr_taken = !addr_taken.is_empty();
-        let (dom_intervals, prev_refinable) = build_dom_index(func, &dom, &preds, &addr_taken);
+        let (dom_intervals, prev_refinable) = build_dom_index(func, dom, &preds, &addr_taken);
         Solver {
             // A constant carries no width of its own; it is read at whatever
             // width its consumer asks for. See `operand`.

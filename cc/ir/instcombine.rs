@@ -283,8 +283,11 @@ pub fn run(func: &mut Function, types: &TypeTable) -> bool {
                 let (block, id) = *available.entry(key).or_insert((bb.id, dst));
                 (id != dst
                     && (block == bb.id
-                        || dom
-                            .get_or_init(|| super::dominate::domtree_build(func))
+                        || func
+                            .cached_domtree()
+                            .unwrap_or_else(|| {
+                                dom.get_or_init(|| super::dominate::domtree_build(func))
+                            })
                             .dominates(block, bb.id)))
                 .then_some(Simplification::CopyFrom(id))
             }) else {

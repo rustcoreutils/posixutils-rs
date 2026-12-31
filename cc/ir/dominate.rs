@@ -16,49 +16,56 @@
 //
 
 use super::{BasicBlockId, Function};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// The dominator tree of one function, as of the moment it was computed.
+/// Sentinel for a block ID absent from the dense slot table.
+const ABSENT_SLOT: u32 = u32::MAX;
+
+/// The dominator tree of one function, cached on [`Function`] by `cfg_epoch`
+/// or returned fresh by [`domtree_build`].
 ///
-/// This used to live on the IR itself -- `idom`, `dom_level`, `dom_children`
-/// and `dom_frontier` on every `BasicBlock`, `max_dom_level` on the
-/// `Function` -- computed once during linearization and never recomputed.
-/// Inlining splices whole CFGs into callers and DCE deletes blocks, both
-/// afterwards, so from that point the fields described a control-flow graph
-/// that no longer existed. It was not a live defect only because nothing
-/// downstream read them; the first pass that did -- GVN or LICM, next on the
-/// roadmap -- would have read stale data and miscompiled silently.
-///
-/// Holding the answer in a value returned by the query makes that
-/// unrepresentable: a `DomTree` is a snapshot, a pass that changes the CFG
-/// drops it, and code that needs one asks again. There is no field to forget
-/// to invalidate.
-#[derive(Debug, Clone, Default)]
+/// Uses dense `BasicBlockId`-indexed lookup (`slot_by_id`) and iterative DFS
+/// entry/exit timestamps (`tin`/`tout`) so `idom`, `level`, `children`, and
+/// `dominates` are all O(1) with zero hashing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DomTree {
-    /// Position of each block in the parallel vectors below.
-    index: HashMap<BasicBlockId, usize>,
+    /// `slot_by_id[id.0]` holds the position of `id` in the parallel vectors
+    /// below, or `ABSENT_SLOT` if `id` is not a block in the function.
+    slot_by_id: Vec<u32>,
     idom: Vec<Option<BasicBlockId>>,
     level: Vec<u32>,
     children: Vec<Vec<BasicBlockId>>,
+    /// DFS preorder entry timestamp (1-based; 0 for unreachable blocks).
+    tin: Vec<u32>,
+    /// DFS preorder subtree maximum timestamp (0 for unreachable blocks).
+    tout: Vec<u32>,
 }
 
 impl DomTree {
+    #[inline]
     fn slot(&self, id: BasicBlockId) -> Option<usize> {
-        self.index.get(&id).copied()
+        self.slot_by_id
+            .get(id.0 as usize)
+            .copied()
+            .filter(|&s| s != ABSENT_SLOT)
+            .map(|s| s as usize)
     }
 
     /// The closest strict dominator of `id`, or `None` for the entry block and
     /// for anything unreachable.
+    #[inline]
     pub fn idom(&self, id: BasicBlockId) -> Option<BasicBlockId> {
         self.slot(id).and_then(|i| self.idom[i])
     }
 
     /// Depth of `id` in the dominator tree; the entry block is 0.
+    #[inline]
     pub fn level(&self, id: BasicBlockId) -> u32 {
         self.slot(id).map(|i| self.level[i]).unwrap_or(0)
     }
 
     /// The blocks `id` immediately dominates.
+    #[inline]
     pub fn children(&self, id: BasicBlockId) -> &[BasicBlockId] {
         match self.slot(id) {
             Some(i) => &self.children[i],
@@ -69,21 +76,45 @@ impl DomTree {
     /// Whether `a` dominates `b`: every path from entry to `b` passes
     /// through `a`. Reflexive.
     ///
-    /// An O(depth) walk up the immediate-dominator chain, not an interval
-    /// test -- fine for the occasional query an optimizer pass makes, and
-    /// worth revisiting if one ever asks per-instruction.
+    /// Answered in O(1) via the dominator tree's DFS `[tin, tout]` interval.
+    #[inline]
     pub fn dominates(&self, a: BasicBlockId, b: BasicBlockId) -> bool {
         if a == b {
             return true;
         }
-        let mut current = b;
-        while let Some(idom) = self.idom(current) {
-            if idom == a {
-                return true;
+        let (Some(sa), Some(sb)) = (self.slot(a), self.slot(b)) else {
+            return false;
+        };
+        let tin_a = self.tin[sa];
+        let tin_b = self.tin[sb];
+        tin_a != 0 && tin_b != 0 && tin_a <= tin_b && self.tout[sb] <= self.tout[sa]
+    }
+}
+
+/// Populate `tin`/`tout` via an iterative preorder DFS over `dom.children`
+/// rooted at `entry`.
+fn compute_dfs_intervals(dom: &mut DomTree, entry: BasicBlockId) {
+    let Some(root) = dom.slot(entry) else {
+        return;
+    };
+    let mut timer = 1u32;
+    dom.tin[root] = timer;
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(dom.idom.len().min(64));
+    stack.push((root, 0));
+    while let Some((slot, next)) = stack.last_mut() {
+        let s = *slot;
+        let i = *next;
+        if let Some(&child_id) = dom.children[s].get(i) {
+            *next = i + 1;
+            if let Some(cs) = dom.slot(child_id) {
+                timer += 1;
+                dom.tin[cs] = timer;
+                stack.push((cs, 0));
             }
-            current = idom;
+        } else {
+            dom.tout[s] = timer;
+            stack.pop();
         }
-        false
     }
 }
 
@@ -94,48 +125,44 @@ const NONE: usize = usize::MAX;
 
 /// The depth-first spanning tree from the entry.
 struct Numbering {
-    /// Each reached block's DFS number.
-    number: HashMap<BasicBlockId, usize>,
+    /// Dense map `number[bb_id.0]` -> DFS number (`NONE` if unreached).
+    number: Vec<usize>,
     /// The block numbered `n`.
     vertex: Vec<BasicBlockId>,
     /// The node `n` was first reached from; `NONE` for the entry.
     parent: Vec<usize>,
-    /// The successors of node `n`: its block's `children`.
-    succs: Vec<Vec<BasicBlockId>>,
 }
 
 /// Number the blocks reachable from the entry in depth-first preorder.
 ///
 /// Iterative, because a function of a few hundred thousand blocks in a chain
 /// is a legal input, and recursion would spend one host stack frame per block.
-fn dfs_numbering(func: &Function) -> Numbering {
+fn dfs_numbering(func: &Function, max_id: usize) -> Numbering {
     let cap = func.blocks.len();
     let mut t = Numbering {
-        number: HashMap::with_capacity(cap),
+        number: vec![NONE; max_id + 1],
         vertex: Vec::with_capacity(cap),
         parent: Vec::with_capacity(cap),
-        succs: Vec::with_capacity(cap),
     };
     // (node, index of the next successor to try)
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(cap.min(64));
     let visit = |t: &mut Numbering, id: BasicBlockId, from: usize| {
         let n = t.vertex.len();
-        t.number.insert(id, n);
+        t.number[id.0 as usize] = n;
         t.vertex.push(id);
         t.parent.push(from);
-        t.succs.push(
-            func.get_block(id)
-                .map(|b| b.children.clone())
-                .unwrap_or_default(),
-        );
         n
     };
     stack.push((visit(&mut t, func.entry, NONE), 0));
     while let Some(&(n, next)) = stack.last() {
-        match t.succs[n].get(next).copied() {
+        let succ = func
+            .get_block(t.vertex[n])
+            .and_then(|b| b.children.get(next))
+            .copied();
+        match succ {
             Some(s) => {
                 stack.last_mut().unwrap().1 += 1;
-                if !t.number.contains_key(&s) {
+                if t.number[s.0 as usize] == NONE {
                     stack.push((visit(&mut t, s, n), 0));
                 }
             }
@@ -154,52 +181,55 @@ fn dfs_numbering(func: &Function) -> Numbering {
 /// depth-first spanning tree with a path-compressing `eval`, then immediate
 /// dominators from the semidominator buckets. O(E log V), whatever the shape.
 ///
-/// It replaced Cooper, Harvey and Kennedy's iterative algorithm, whose
-/// `intersect` walks the dominator chain once per predecessor: a join with
-/// thousands of predecessors under a deep chain -- the two labels every
-/// `if ... goto` in `compile/20001226-1` jumps to, or the end of a big
-/// `switch` -- cost predecessors x depth on every build, and a function is
-/// built for twice per optimization run (`ssa_convert`, `loadfwd`).
-///
 /// The graph is the one `children` records -- which the validator holds to
 /// what the instructions name, `asm goto` labels included -- and nothing
-/// else: a block
-/// the walk from the entry never reaches has no immediate dominator. The
-/// result depends only on the graph, so the tree is the one any correct
-/// algorithm computes; `children` are listed in `func.blocks` order.
-///
-/// The result is returned rather than written into the blocks, so it cannot
-/// outlive the CFG it describes -- see [`DomTree`].
+/// else: a block the walk from the entry never reaches has no immediate
+/// dominator. The result depends only on the graph, so the tree is the one
+/// any correct algorithm computes; `children` are listed in `func.blocks`
+/// order.
 pub fn domtree_build(func: &Function) -> DomTree {
-    let mut dom = DomTree {
-        index: func
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, bb)| (bb.id, i))
-            .collect(),
-        idom: vec![None; func.blocks.len()],
-        level: vec![0; func.blocks.len()],
-        children: vec![Vec::new(); func.blocks.len()],
-    };
-    if func.blocks.is_empty() {
-        return dom;
+    let nblocks = func.blocks.len();
+    if nblocks == 0 {
+        return DomTree::default();
     }
+
+    let mut max_id = func.entry.0 as usize;
+    for bb in &func.blocks {
+        max_id = max_id.max(bb.id.0 as usize);
+        for &c in &bb.children {
+            max_id = max_id.max(c.0 as usize);
+        }
+    }
+
+    let mut slot_by_id = vec![ABSENT_SLOT; max_id + 1];
+    for (i, bb) in func.blocks.iter().enumerate() {
+        slot_by_id[bb.id.0 as usize] = u32::try_from(i).expect("block count exceeds u32::MAX");
+    }
+
+    let mut dom = DomTree {
+        slot_by_id,
+        idom: vec![None; nblocks],
+        level: vec![0; nblocks],
+        children: vec![Vec::new(); nblocks],
+        tin: vec![0; nblocks],
+        tout: vec![0; nblocks],
+    };
 
     let Numbering {
         number,
         vertex,
         parent,
-        succs,
-    } = dfs_numbering(func);
+    } = dfs_numbering(func, max_id);
     let size = vertex.len();
 
     // Predecessors, by DFS number, of every reached node. An edge from a block
     // the walk never reached is not in the graph.
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); size];
-    for (v, out) in succs.iter().enumerate() {
-        for s in out {
-            preds[number[s]].push(v);
+    for (v, &id) in vertex.iter().enumerate() {
+        if let Some(bb) = func.get_block(id) {
+            for &s in &bb.children {
+                preds[number[s.0 as usize]].push(v);
+            }
         }
     }
 
@@ -266,7 +296,7 @@ pub fn domtree_build(func: &Function) -> DomTree {
     let mut level: Vec<u32> = vec![0; size];
     for w in 1..size {
         level[w] = level[idom[w]] + 1;
-        if let Some(&slot) = dom.index.get(&vertex[w]) {
+        if let Some(slot) = dom.slot(vertex[w]) {
             dom.idom[slot] = Some(vertex[idom[w]]);
             dom.level[slot] = level[w];
         }
@@ -275,12 +305,13 @@ pub fn domtree_build(func: &Function) -> DomTree {
     // Children in `func.blocks` order.
     for (i, bb) in func.blocks.iter().enumerate() {
         if let Some(idom_id) = dom.idom[i] {
-            if let Some(&slot) = dom.index.get(&idom_id) {
+            if let Some(slot) = dom.slot(idom_id) {
                 dom.children[slot].push(bb.id);
             }
         }
     }
 
+    compute_dfs_intervals(&mut dom, func.entry);
     dom
 }
 
@@ -294,9 +325,10 @@ pub fn domtree_build(func: &Function) -> DomTree {
 /// both were built from.
 #[derive(Debug, Clone, Default)]
 pub struct DomFrontiers {
-    /// Each block's frontier, listed in `func.blocks` order. A block with an
-    /// empty frontier has no entry.
-    frontier: HashMap<BasicBlockId, Vec<BasicBlockId>>,
+    /// Dense lookup: `slot_by_id[id.0]` -> slot in `frontiers` (`ABSENT_SLOT` if absent).
+    slot_by_id: Vec<u32>,
+    /// Each block's frontier, listed in `func.blocks` order.
+    frontiers: Vec<Vec<BasicBlockId>>,
 }
 
 impl DomFrontiers {
@@ -318,18 +350,22 @@ impl DomFrontiers {
     /// unreachable predecessor is taken only into such a block: an unreachable
     /// block dominates nothing reachable.
     pub fn build(func: &Function, dom: &DomTree) -> Self {
-        let mut preds: HashMap<BasicBlockId, Vec<BasicBlockId>> = HashMap::new();
+        let n = func.blocks.len();
+        let mut preds: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
         for bb in &func.blocks {
             for &s in &bb.children {
-                preds.entry(s).or_default().push(bb.id);
+                if let Some(slot) = dom.slot(s) {
+                    preds[slot].push(bb.id);
+                }
             }
         }
         let reachable = |id: BasicBlockId| id == func.entry || dom.idom(id).is_some();
 
-        let mut frontier: HashMap<BasicBlockId, Vec<BasicBlockId>> = HashMap::new();
-        for y in func.blocks.iter().map(|bb| bb.id) {
-            let target = dom.idom(y);
-            for &p in preds.get(&y).into_iter().flatten() {
+        let mut frontiers: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
+        for (yi, bb) in func.blocks.iter().enumerate() {
+            let y = bb.id;
+            let target = dom.idom[yi];
+            for &p in &preds[yi] {
                 if target.is_some() && !reachable(p) {
                     continue;
                 }
@@ -338,21 +374,36 @@ impl DomFrontiers {
                     if Some(r) == target {
                         break;
                     }
-                    let df = frontier.entry(r).or_default();
+                    let Some(rs) = dom.slot(r) else {
+                        break;
+                    };
+                    let df = &mut frontiers[rs];
                     if df.last() == Some(&y) {
                         break;
                     }
                     df.push(y);
-                    runner = dom.idom(r);
+                    runner = dom.idom[rs];
                 }
             }
         }
-        DomFrontiers { frontier }
+        DomFrontiers {
+            slot_by_id: dom.slot_by_id.clone(),
+            frontiers,
+        }
     }
 
     /// The dominance frontier of `id`.
+    #[inline]
     pub fn frontier(&self, id: BasicBlockId) -> &[BasicBlockId] {
-        self.frontier.get(&id).map_or(&[], Vec::as_slice)
+        match self
+            .slot_by_id
+            .get(id.0 as usize)
+            .copied()
+            .filter(|&s| s != ABSENT_SLOT)
+        {
+            Some(i) => &self.frontiers[i as usize],
+            None => &[],
+        }
     }
 
     /// The iterated dominance frontier of a set of blocks: the limit of
@@ -678,7 +729,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn oracle(func: &Function) -> DomTree {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeSet, HashMap};
         // Nodes: everything the walk from the entry reaches, including a
         // successor id with no block behind it.
         let mut nodes: Vec<BasicBlockId> = vec![func.entry];
@@ -727,16 +778,24 @@ mod tests {
             }
         }
 
+        let max_id = func
+            .blocks
+            .iter()
+            .map(|b| b.id.0 as usize)
+            .chain(std::iter::once(func.entry.0 as usize))
+            .max()
+            .unwrap_or(0);
+        let mut slot_by_id = vec![ABSENT_SLOT; max_id + 1];
+        for (i, bb) in func.blocks.iter().enumerate() {
+            slot_by_id[bb.id.0 as usize] = i as u32;
+        }
         let mut tree = DomTree {
-            index: func
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(i, bb)| (bb.id, i))
-                .collect(),
+            slot_by_id,
             idom: vec![None; func.blocks.len()],
             level: vec![0; func.blocks.len()],
             children: vec![Vec::new(); func.blocks.len()],
+            tin: vec![0; func.blocks.len()],
+            tout: vec![0; func.blocks.len()],
         };
         for &n in nodes.iter().skip(1) {
             let d = &dom[&n];
@@ -746,18 +805,19 @@ mod tests {
                 .max_by_key(|x| dom[*x].len())
                 .copied();
             let level = (d.len() - 1) as u32;
-            if let Some(&slot) = tree.index.get(&n) {
+            if let Some(slot) = tree.slot(n) {
                 tree.idom[slot] = idom;
                 tree.level[slot] = level;
             }
         }
         for (i, bb) in func.blocks.iter().enumerate() {
             if let Some(p) = tree.idom[i] {
-                if let Some(&slot) = tree.index.get(&p) {
+                if let Some(slot) = tree.slot(p) {
                     tree.children[slot].push(bb.id);
                 }
             }
         }
+        compute_dfs_intervals(&mut tree, func.entry);
         tree
     }
 
@@ -784,6 +844,34 @@ mod tests {
                 "{what}: children of {:?}",
                 bb.id
             );
+        }
+        // Verify O(1) DFS interval dominance agrees with an idom-chain walk for
+        // every pair of blocks (including unreachable ones).
+        if func.blocks.len() <= 32 {
+            let walk_dom = |a: BasicBlockId, b: BasicBlockId| -> bool {
+                if a == b {
+                    return true;
+                }
+                let mut cur = b;
+                while let Some(p) = want.idom(cur) {
+                    if p == a {
+                        return true;
+                    }
+                    cur = p;
+                }
+                false
+            };
+            for a in &func.blocks {
+                for b in &func.blocks {
+                    assert_eq!(
+                        got.dominates(a.id, b.id),
+                        walk_dom(a.id, b.id),
+                        "{what}: dominates({:?}, {:?})",
+                        a.id,
+                        b.id
+                    );
+                }
+            }
         }
     }
 
@@ -869,6 +957,8 @@ mod tests {
         let dom = domtree_build(&cfg(&edges));
         assert_eq!(dom.idom(BasicBlockId(n - 1)), Some(BasicBlockId(n - 2)));
         assert_eq!(dom.level(BasicBlockId(n - 1)), n - 1);
+        assert!(dom.dominates(BasicBlockId(0), BasicBlockId(n - 1)));
+        assert!(!dom.dominates(BasicBlockId(n - 1), BasicBlockId(0)));
     }
 
     /// A tree is a snapshot: it describes the CFG it was built from.
@@ -896,5 +986,26 @@ mod tests {
         // The old tree still answers about the old graph -- it is a value, not
         // a view, so nothing about it silently changed underneath.
         assert_eq!(before.idom(BasicBlockId(4)), Some(BasicBlockId(3)));
+    }
+
+    #[test]
+    fn test_cfg_epoch_caches_and_invalidates_domtree() {
+        let mut func = make_test_cfg();
+        assert!(func.cached_domtree().is_none());
+
+        let epoch1 = func.cfg_epoch();
+        let dom1 = func.ensure_domtree().clone();
+        assert_eq!(dom1.idom(BasicBlockId(4)), Some(BasicBlockId(3)));
+        assert_eq!(func.cfg_epoch(), epoch1);
+        assert_eq!(func.cached_domtree(), Some(&dom1));
+
+        // CFG edit via cfg.rs bumps cfg_epoch and drops the stale cache.
+        func.add_edge(BasicBlockId(0), BasicBlockId(4));
+        assert_ne!(func.cfg_epoch(), epoch1);
+        assert!(func.cached_domtree().is_none());
+
+        let dom2 = func.ensure_domtree();
+        assert_eq!(dom2.idom(BasicBlockId(4)), Some(BasicBlockId(0)));
+        assert!(!dom2.dominates(BasicBlockId(3), BasicBlockId(4)));
     }
 }

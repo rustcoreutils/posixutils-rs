@@ -35,7 +35,7 @@ jobs:
 
       - name: Run pinned Debian python3.13 on native arm64
         env:
-          FULL_PACKAGE: ${{ inputs.full_package != false }}
+          FULL_PACKAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_package || true }}
         run: |
           set -euo pipefail
           work=$(mktemp -d)
@@ -50,7 +50,7 @@ jobs:
             --security-opt seccomp=unconfined \
             -v "$work:/work" \
             "$image" sleep infinity)
-          trap 'docker stop "$id" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          trap 'docker stop "$id" >/dev/null 2>&1 || true; sudo rm -rf "$work" || true' EXIT
 
           docker exec "$id" nice /work/prepare
           docker exec "$id" env DEBIAN_FRONTEND=noninteractive \
@@ -80,7 +80,7 @@ jobs:
               export CC=c17 C17_MODE=c17 C17_HOST_CC=/work/python3.13-c17/bin/host
               export C17_TRACE=/work/python3.13-c17/tools
               export DEB_BUILD_OPTIONS="parallel=$(nproc) nopgo nolto"
-              debian/rules stamps/stamp-build-debug
+              debian/rules stamps/stamp-build-static stamps/stamp-build-debug
             '
           fi
 

@@ -7,12 +7,15 @@ on:
         description: 'Run full Debian python3.13 package build before targeted debug gates'
         type: boolean
         default: true
+  pull_request:
+    types: [labeled]
 
 permissions:
   contents: read
 
 jobs:
   arm64-cpython-debug:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'arm64-cpython'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -32,7 +35,7 @@ jobs:
 
       - name: Run pinned Debian python3.13 on native arm64
         env:
-          FULL_PACKAGE: ${{ inputs.full_package }}
+          FULL_PACKAGE: ${{ inputs.full_package != false }}
         run: |
           set -euo pipefail
           work=$(mktemp -d)

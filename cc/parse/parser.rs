@@ -377,6 +377,9 @@ pub struct Parser<'a> {
     /// lists, grouped declarators), capped to diagnose hostile inputs cleanly
     /// instead of overflowing the compiler thread stack.
     pub(super) nesting_depth: u32,
+    /// Depth of active GNU `__extension__` constructs suppressing pedantic
+    /// extension diagnostics (`strict_extension`).
+    pub(super) extension_depth: u32,
 }
 
 // Allow 10,000+ nested parentheses (GCC torture compile/limits-exprparen) on
@@ -438,6 +441,7 @@ impl<'a> Parser<'a> {
             local_labels: Vec::new(),
             next_local_label: 0,
             nesting_depth: 0,
+            extension_depth: 0,
             pack_current: None,
             pack_stack: Vec::new(),
             storage_order_current: StorageOrderPragma::Default,
@@ -593,9 +597,10 @@ impl<'a> Parser<'a> {
         self.current().typ
     }
 
-    /// Diagnose a compatibility extension only in the C17 invocation.
+    /// Diagnose a compatibility extension only in the C17 invocation, unless
+    /// suppressed by an enclosing GNU `__extension__` marker.
     pub(super) fn strict_extension(&self, pos: Position, message: &str) {
-        if self.idents.strict {
+        if self.idents.strict && self.extension_depth == 0 {
             crate::diag::pedwarn(pos, &gettext(message));
         }
     }
@@ -845,16 +850,37 @@ impl<'a> Parser<'a> {
 }
 
 impl Parser<'_> {
-    /// Consume any `__extension__` keywords here.
+    /// Consume any `__extension__` keywords here, returning whether at least
+    /// one was present.
     ///
     /// gcc takes `__extension__` before an external declaration, a block
     /// item, a member declaration and a `for` declaration, and as a unary
-    /// prefix; it marks a GNU construct and changes nothing about what
-    /// follows. The callers are those places.
-    pub(super) fn skip_gnu_extension(&mut self) {
+    /// prefix; inside the construct it suppresses pedantic extension
+    /// diagnostics (as glibc's `<complex.h>` relies on for `_Complex_I`).
+    pub(super) fn skip_gnu_extension(&mut self) -> bool {
+        let mut saw = false;
         while self.is_keyword(crate::kw::GNU_EXTENSION) {
+            saw = true;
             self.advance();
         }
+        saw
+    }
+
+    /// Run `f` with GNU `__extension__` pedantic suppression active when
+    /// `active` is true.
+    pub(super) fn with_gnu_extension<R>(
+        &mut self,
+        active: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if active {
+            self.extension_depth += 1;
+        }
+        let result = f(self);
+        if active {
+            self.extension_depth -= 1;
+        }
+        result
     }
 
     pub(super) fn is_declaration_start(&self) -> bool {

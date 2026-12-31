@@ -291,24 +291,26 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_external_decl(&mut self) -> ParseResult<ExternalDecl> {
-        self.skip_gnu_extension();
-        // `__label__` declares labels local to a block; at file scope gcc
-        // reads it as a misplaced keyword where a declarator should begin.
-        if self.current_ident() == Some(crate::kw::GNU_LABEL) {
-            return Err(ParseError::new(
-                gettext("expected identifier or '(' before '__label__'"),
-                self.current_pos(),
-            ));
-        }
-        if self.at_attribute_declaration() {
-            return self.parse_file_attribute_declaration();
-        }
-        // GNU basic asm: no declaration starts with `asm`, which is only
-        // ever an asm label after a declarator.
-        if self.is_asm_keyword() {
-            return self.parse_file_scope_asm();
-        }
-        self.parse_declaration(DeclScope::File)
+        let ext = self.skip_gnu_extension();
+        self.with_gnu_extension(ext, |p| {
+            // `__label__` declares labels local to a block; at file scope gcc
+            // reads it as a misplaced keyword where a declarator should begin.
+            if p.current_ident() == Some(crate::kw::GNU_LABEL) {
+                return Err(ParseError::new(
+                    gettext("expected identifier or '(' before '__label__'"),
+                    p.current_pos(),
+                ));
+            }
+            if p.at_attribute_declaration() {
+                return p.parse_file_attribute_declaration();
+            }
+            // GNU basic asm: no declaration starts with `asm`, which is only
+            // ever an asm label after a declarator.
+            if p.is_asm_keyword() {
+                return p.parse_file_scope_asm();
+            }
+            p.parse_declaration(DeclScope::File)
+        })
     }
 
     /// Define the function the first declarator of an external declaration

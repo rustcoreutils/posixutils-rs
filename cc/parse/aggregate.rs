@@ -742,258 +742,262 @@ impl Parser<'_> {
                 continue;
             }
 
-            self.skip_gnu_extension();
+            let ext = self.skip_gnu_extension();
+            self.with_gnu_extension(ext, |p| p.parse_member_declaration(&mut members))?;
+        }
+        Ok(members)
+    }
 
-            // Check for _Static_assert in struct (C11 6.7.2.1p1)
-            if self.is_static_assert() {
-                self.parse_static_assert()?;
-                continue;
-            }
+    /// Parse a single member declaration (or `_Static_assert`) inside a struct
+    /// or union body.
+    fn parse_member_declaration(&mut self, members: &mut Vec<StructMember>) -> ParseResult<()> {
+        // Check for _Static_assert in struct (C11 6.7.2.1p1)
+        if self.is_static_assert() {
+            self.parse_static_assert()?;
+            return Ok(());
+        }
 
-            // An `_Alignas` keyword is the declaration's that wrote it, and
-            // the bit-field check below must not see the previous member's.
-            self.pending.spec.alignas_kw = None;
+        // An `_Alignas` keyword is the declaration's that wrote it, and
+        // the bit-field check below must not see the previous member's.
+        self.pending.spec.alignas_kw = None;
 
-            // Parse member declaration
-            let specs_start = self.pos;
-            // Clear any leftover attribute state from the previous member.
-            let _ = self.take_pending_decl_attrs();
-            let member_specs = self.parse_declaration_specifiers(SpecContext::Member)?;
-            // A member never takes another storage order from its own
-            // declaration; the struct it is in decides.
-            self.ignore_written_storage_order(member_specs.written_order);
-            // Whether the specifiers spell out a structure or union -- the
-            // only thing that can make an anonymous member -- rather than
-            // naming one through a typedef.
-            let spelled_tag = self.tokens[specs_start..self.pos].iter().any(|t| {
+        // Parse member declaration
+        let specs_start = self.pos;
+        // Clear any leftover attribute state from the previous member.
+        let _ = self.take_pending_decl_attrs();
+        let member_specs = self.parse_declaration_specifiers(SpecContext::Member)?;
+        // A member never takes another storage order from its own
+        // declaration; the struct it is in decides.
+        self.ignore_written_storage_order(member_specs.written_order);
+        // Whether the specifiers spell out a structure or union -- the
+        // only thing that can make an anonymous member -- rather than
+        // naming one through a typedef.
+        let spelled_tag = self.tokens[specs_start..self.pos].iter().any(|t| {
                 matches!(&t.value, TokenValue::Ident(id) if *id == crate::kw::STRUCT || *id == crate::kw::UNION)
             });
-            let member_base_type = &member_specs.ty;
-            let is_struct_or_union =
-                matches!(member_base_type.kind(), TypeKind::Struct | TypeKind::Union);
-            let member_base_type_id = match member_specs.id {
-                Some(id) => id,
-                None => self.types.intern(member_base_type.clone()),
-            };
+        let member_base_type = &member_specs.ty;
+        let is_struct_or_union =
+            matches!(member_base_type.kind(), TypeKind::Struct | TypeKind::Union);
+        let member_base_type_id = match member_specs.id {
+            Some(id) => id,
+            None => self.types.intern(member_base_type.clone()),
+        };
 
-            // Skip any __attribute__ after type specifier (before member name)
-            self.skip_extensions();
-            // An alignment or `packed` among the specifiers is the whole
-            // declaration's, and reaches every declarator in it:
-            // `__attribute__((aligned(8))) int b, c;` aligns both.
-            let specifier_align = self.take_member_align();
-            let member_spec_attrs = self.specifier_attrs();
+        // Skip any __attribute__ after type specifier (before member name)
+        self.skip_extensions();
+        // An alignment or `packed` among the specifiers is the whole
+        // declaration's, and reaches every declarator in it:
+        // `__attribute__((aligned(8))) int b, c;` aligns both.
+        let specifier_align = self.take_member_align();
+        let member_spec_attrs = self.specifier_attrs();
 
-            // C11 anonymous struct/union members: "struct { ... };" or "union { ... };"
-            // These have no declarator name, just end with ';'
-            if is_struct_or_union && self.is_special(b';') {
-                // C17 6.7.2.1p13: only a specifier with no tag makes an
-                // anonymous member. `struct T;` or `struct T { ... };` here
-                // declares the tag and nothing else, as gcc reads it --
-                // taking it as a member made `struct A { struct A; }`
-                // contain itself.
-                // A typedef name for one is not a specifier that makes an
-                // anonymous member either (6.7.2.1p13 asks for a
-                // struct-or-union-specifier): `T;` declares nothing, and
-                // taking it as a member changed the layout gcc gives.
-                let tagged = self.types.tag_name(member_base_type_id).is_some();
-                if tagged || !spelled_tag {
-                    diag::pedwarn_default(
-                        self.current_pos(),
-                        &gettext("declaration does not declare anything"),
-                    );
-                    self.advance(); // consume ';'
-                    continue;
-                }
-                // The anonymous member's own members join this name space
-                // (C17 6.7.2.1p13), so they may not repeat one already here.
-                let existing = self.member_names(&members);
-                let added = self
-                    .types
-                    .composite(member_base_type_id)
-                    .map(|c| self.member_names(&c.members))
-                    .unwrap_or_default();
-                for name in added.iter().filter(|n| existing.contains(n)) {
-                    let spelled = self.idents.get_opt(*name).unwrap_or("").to_string();
-                    diag::error_args(self.current_pos(), "duplicate member '{0}'", &[&spelled]);
-                }
+        // C11 anonymous struct/union members: "struct { ... };" or "union { ... };"
+        // These have no declarator name, just end with ';'
+        if is_struct_or_union && self.is_special(b';') {
+            // C17 6.7.2.1p13: only a specifier with no tag makes an
+            // anonymous member. `struct T;` or `struct T { ... };` here
+            // declares the tag and nothing else, as gcc reads it --
+            // taking it as a member made `struct A { struct A; }`
+            // contain itself.
+            // A typedef name for one is not a specifier that makes an
+            // anonymous member either (6.7.2.1p13 asks for a
+            // struct-or-union-specifier): `T;` declares nothing, and
+            // taking it as a member changed the layout gcc gives.
+            let tagged = self.types.tag_name(member_base_type_id).is_some();
+            if tagged || !spelled_tag {
+                diag::pedwarn_default(
+                    self.current_pos(),
+                    &gettext("declaration does not declare anything"),
+                );
+                self.advance(); // consume ';'
+                return Ok(());
+            }
+            // The anonymous member's own members join this name space
+            // (C17 6.7.2.1p13), so they may not repeat one already here.
+            let existing = self.member_names(members);
+            let added = self
+                .types
+                .composite(member_base_type_id)
+                .map(|c| self.member_names(&c.members))
+                .unwrap_or_default();
+            for name in added.iter().filter(|n| existing.contains(n)) {
+                let spelled = self.idents.get_opt(*name).unwrap_or("").to_string();
+                diag::error_args(self.current_pos(), "duplicate member '{0}'", &[&spelled]);
+            }
+            members.push(StructMember {
+                name: StringId::EMPTY,
+                typ: member_base_type_id,
+                offset: ByteSize::ZERO,
+                bitfield: None,
+                // gcc takes an alignment written here and ignores
+                // `packed`, silently: the anonymous member keeps its
+                // type's alignment.
+                align: MemberAlign {
+                    packed: false,
+                    ..specifier_align
+                },
+            });
+            self.advance(); // consume ';'
+            return Ok(());
+        }
+
+        loop {
+            // An unnamed bit-field, first in the list or after a comma:
+            // `int a : 1, : 2, b : 3;` and `unsigned char :1, :1, x:1;`
+            if self.is_special(b':') {
+                // Unnamed bitfield: parse width only
+                self.advance(); // consume ':'
+                let width = self.parse_bitfield_width()?;
+                self.validate_bitfield(member_base_type_id, width, false)?;
+                // Attributes after the width are this field's, as after
+                // a named one: `int :5 __attribute__((aligned(8)))`
+                // places it at the next 8-byte boundary under gcc, and
+                // `packed` packs it.
+                self.skip_extensions();
+                let typ = self.apply_pending_type_attrs(member_base_type_id);
+                let align = specifier_align.merge(self.take_member_align());
+
                 members.push(StructMember {
                     name: StringId::EMPTY,
-                    typ: member_base_type_id,
+                    typ,
                     offset: ByteSize::ZERO,
-                    bitfield: None,
-                    // gcc takes an alignment written here and ignores
-                    // `packed`, silently: the anonymous member keeps its
-                    // type's alignment.
-                    align: MemberAlign {
-                        packed: false,
-                        ..specifier_align
-                    },
-                });
-                self.advance(); // consume ';'
-                continue;
-            }
-
-            loop {
-                // An unnamed bit-field, first in the list or after a comma:
-                // `int a : 1, : 2, b : 3;` and `unsigned char :1, :1, x:1;`
-                if self.is_special(b':') {
-                    // Unnamed bitfield: parse width only
-                    self.advance(); // consume ':'
-                    let width = self.parse_bitfield_width()?;
-                    self.validate_bitfield(member_base_type_id, width, false)?;
-                    // Attributes after the width are this field's, as after
-                    // a named one: `int :5 __attribute__((aligned(8)))`
-                    // places it at the next 8-byte boundary under gcc, and
-                    // `packed` packs it.
-                    self.skip_extensions();
-                    let typ = self.apply_pending_type_attrs(member_base_type_id);
-                    let align = specifier_align.merge(self.take_member_align());
-
-                    members.push(StructMember {
-                        name: StringId::EMPTY,
-                        typ,
-                        offset: ByteSize::ZERO,
-                        bitfield: Some(BitfieldPlacement::new(width)),
-                        align,
-                    });
-
-                    if self.is_special(b',') {
-                        self.advance();
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-
-                // VLAs are not allowed in struct members
-                let ParsedDeclarator {
-                    name,
-                    typ,
-                    vla,
-                    pos: member_pos,
-                    params,
-                    ..
-                } = self.parse_declarator(member_base_type_id, DeclaratorContext::Declaration)?;
-                self.reject_identifier_list(params.as_ref());
-                self.reject_address_space(typ, "structure field", name, member_pos);
-
-                // C99 6.7.5.2: VLAs cannot be members of structures or unions
-                if !vla.is_empty() {
-                    return Err(ParseError::new(
-                        "variable length arrays cannot be structure or union members".to_string(),
-                        self.current_pos(),
-                    ));
-                }
-
-                // 6.7.2.1p9 says the same of a member that reached its
-                // variably modified type through its specifiers -- a
-                // typedef, or `typeof(int[n])` -- the declarator having
-                // written no `[n]`, so the check above sees nothing. Without
-                // this the member looked like a flexible array (its extent is
-                // absent) and drew a diagnostic about that instead. gcc's
-                // wording.
-                if !member_specs.vm_dims.is_empty() {
-                    return Err(ParseError::new(
-                        "a member of a structure or union cannot have a variably modified type"
-                            .to_string(),
-                        self.current_pos(),
-                    ));
-                }
-
-                // Check for bitfield: name : width
-                let bit_width = if self.is_special(b':') {
-                    self.advance(); // consume ':'
-                    let width = self.parse_bitfield_width()?;
-                    // Validate bitfield type and width (this is a named bitfield)
-                    self.validate_bitfield(typ, width, true)?;
-                    Some(width)
-                } else {
-                    None
-                };
-
-                // Skip any __attribute__ after member declaration
-                self.skip_extensions();
-                self.drop_pending_symbol_attrs(name, member_pos);
-
-                // A member's type attributes are the member's: consuming
-                // them here sizes the member, and keeps a `mode(M)` from
-                // staying pending for the enclosing declaration.
-                let typ = self.apply_pending_type_attrs(typ);
-
-                // What this declarator adds to the specifiers' alignment.
-                let member_align = specifier_align.merge(self.take_member_align());
-                // C11 6.7.5p5: the `_Alignas` keyword may not weaken a
-                // member's alignment either; the `aligned` attribute may.
-                if let (Some(written), Some(_)) =
-                    (member_align.written, self.pending.spec.alignas_kw)
-                {
-                    let natural = self.types.natural_align(typ);
-                    if Align::of_bytes(u64::from(written)) < natural {
-                        let spelled = self.idents.get_opt(name).unwrap_or("").to_string();
-                        diag::error_args(
-                            self.current_pos(),
-                            "'_Alignas' specifiers cannot reduce alignment of '{0}'",
-                            &[&spelled],
-                        );
-                    }
-                }
-
-                // C17 6.7.2.1p3: no member of incomplete or function type,
-                // the flexible array member excepted. A member of the type
-                // being defined is the same violation -- the tag is
-                // incomplete until its `}` -- and one that got through made
-                // a type that contains itself, which every walk over its
-                // members followed forever.
-                if !self.check_member_type(name, typ) {
-                    if self.is_special(b',') {
-                        self.advance();
-                        continue;
-                    }
-                    break;
-                }
-
-                // C17 6.7.2.1p2: members share one name space, so a
-                // repeated name is a constraint violation. Unnamed members
-                // -- anonymous struct/union members and unnamed bitfields
-                // -- all carry the empty name and are not repeats of each
-                // other.
-                if name != StringId::EMPTY && self.member_names(&members).contains(&name) {
-                    let spelled = self.idents.get_opt(name).unwrap_or("").to_string();
-                    diag::error_args(self.current_pos(), "duplicate member '{0}'", &[&spelled]);
-                }
-
-                members.push(StructMember {
-                    name,
-                    typ,
-                    offset: ByteSize::ZERO, // Computed later
-                    bitfield: bit_width.map(BitfieldPlacement::new),
-                    align: member_align,
+                    bitfield: Some(BitfieldPlacement::new(width)),
+                    align,
                 });
 
                 if self.is_special(b',') {
                     self.advance();
-                    self.begin_declarator(&member_spec_attrs);
+                    continue;
                 } else {
                     break;
                 }
             }
 
-            // C17 6.7.2.1 requires the `;`. gcc accepts a member list
-            // whose last declaration lacks one, with a warning that
-            // `-pedantic-errors` makes an error -- there is nothing
-            // ambiguous about `struct S { int a; int b }`, the `}` says the
-            // list ended.
-            if self.is_special(b'}') {
-                diag::pedwarn_default(
+            // VLAs are not allowed in struct members
+            let ParsedDeclarator {
+                name,
+                typ,
+                vla,
+                pos: member_pos,
+                params,
+                ..
+            } = self.parse_declarator(member_base_type_id, DeclaratorContext::Declaration)?;
+            self.reject_identifier_list(params.as_ref());
+            self.reject_address_space(typ, "structure field", name, member_pos);
+
+            // C99 6.7.5.2: VLAs cannot be members of structures or unions
+            if !vla.is_empty() {
+                return Err(ParseError::new(
+                    "variable length arrays cannot be structure or union members".to_string(),
                     self.current_pos(),
-                    &gettext("no semicolon at end of struct or union"),
-                );
+                ));
+            }
+
+            // 6.7.2.1p9 says the same of a member that reached its
+            // variably modified type through its specifiers -- a
+            // typedef, or `typeof(int[n])` -- the declarator having
+            // written no `[n]`, so the check above sees nothing. Without
+            // this the member looked like a flexible array (its extent is
+            // absent) and drew a diagnostic about that instead. gcc's
+            // wording.
+            if !member_specs.vm_dims.is_empty() {
+                return Err(ParseError::new(
+                    "a member of a structure or union cannot have a variably modified type"
+                        .to_string(),
+                    self.current_pos(),
+                ));
+            }
+
+            // Check for bitfield: name : width
+            let bit_width = if self.is_special(b':') {
+                self.advance(); // consume ':'
+                let width = self.parse_bitfield_width()?;
+                // Validate bitfield type and width (this is a named bitfield)
+                self.validate_bitfield(typ, width, true)?;
+                Some(width)
             } else {
-                self.expect_special(b';')?;
+                None
+            };
+
+            // Skip any __attribute__ after member declaration
+            self.skip_extensions();
+            self.drop_pending_symbol_attrs(name, member_pos);
+
+            // A member's type attributes are the member's: consuming
+            // them here sizes the member, and keeps a `mode(M)` from
+            // staying pending for the enclosing declaration.
+            let typ = self.apply_pending_type_attrs(typ);
+
+            // What this declarator adds to the specifiers' alignment.
+            let member_align = specifier_align.merge(self.take_member_align());
+            // C11 6.7.5p5: the `_Alignas` keyword may not weaken a
+            // member's alignment either; the `aligned` attribute may.
+            if let (Some(written), Some(_)) = (member_align.written, self.pending.spec.alignas_kw) {
+                let natural = self.types.natural_align(typ);
+                if Align::of_bytes(u64::from(written)) < natural {
+                    let spelled = self.idents.get_opt(name).unwrap_or("").to_string();
+                    diag::error_args(
+                        self.current_pos(),
+                        "'_Alignas' specifiers cannot reduce alignment of '{0}'",
+                        &[&spelled],
+                    );
+                }
+            }
+
+            // C17 6.7.2.1p3: no member of incomplete or function type,
+            // the flexible array member excepted. A member of the type
+            // being defined is the same violation -- the tag is
+            // incomplete until its `}` -- and one that got through made
+            // a type that contains itself, which every walk over its
+            // members followed forever.
+            if !self.check_member_type(name, typ) {
+                if self.is_special(b',') {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+
+            // C17 6.7.2.1p2: members share one name space, so a
+            // repeated name is a constraint violation. Unnamed members
+            // -- anonymous struct/union members and unnamed bitfields
+            // -- all carry the empty name and are not repeats of each
+            // other.
+            if name != StringId::EMPTY && self.member_names(members).contains(&name) {
+                let spelled = self.idents.get_opt(name).unwrap_or("").to_string();
+                diag::error_args(self.current_pos(), "duplicate member '{0}'", &[&spelled]);
+            }
+
+            members.push(StructMember {
+                name,
+                typ,
+                offset: ByteSize::ZERO, // Computed later
+                bitfield: bit_width.map(BitfieldPlacement::new),
+                align: member_align,
+            });
+
+            if self.is_special(b',') {
+                self.advance();
+                self.begin_declarator(&member_spec_attrs);
+            } else {
+                break;
             }
         }
-        Ok(members)
+
+        // C17 6.7.2.1 requires the `;`. gcc accepts a member list
+        // whose last declaration lacks one, with a warning that
+        // `-pedantic-errors` makes an error -- there is nothing
+        // ambiguous about `struct S { int a; int b }`, the `}` says the
+        // list ended.
+        if self.is_special(b'}') {
+            diag::pedwarn_default(
+                self.current_pos(),
+                &gettext("no semicolon at end of struct or union"),
+            );
+        } else {
+            self.expect_special(b';')?;
+        }
+        Ok(())
     }
 
     /// Whether a member may have type `typ` (C17 6.7.2.1p3), diagnosing it

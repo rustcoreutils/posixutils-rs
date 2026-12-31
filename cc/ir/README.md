@@ -454,24 +454,23 @@ FVal(FloatVal) - float constant ${n}
 
 ### Instruction Fields
 
-Inline, on every instruction:
+`Instruction` is packed to a single 64-byte cache line. Inline on every
+instruction:
 
-```
+```text
 op: Opcode              - operation
-target: PseudoId        - result (optional)
-src: Vec<PseudoId>      - operands
-typ: TypeId             - result type, for every opcode
-size: u32               - result width in bits, for every opcode
-src_typ/src_size        - operand type and width, for an opcode that reads
-                          another type than it produces: the conversions,
-                          the comparisons, the bit counts. Read them
-                          through `Instruction::operand_type`/`operand_width`
-offset: i64             - byte displacement of a load or store; the level of
+target()                - result PseudoId (compact 4-byte optional)
+src: SmallOps           - operands (up to 3 inline; 4+ spill to heap)
+typ()                   - result TypeId (compact 4-byte optional)
+size: Bits              - result width in bits, for every opcode
+payload                 - mutually exclusive 8-byte payload:
+  src_typ()/src_size()    operand type and width for `reads_another_type`
+                          ops (read through `operand_type`/`operand_width`)
+  offset()                byte displacement of a load or store; the level of
                           frame_address/return_address (`frame_level()`)
-bb_true/bb_false        - branch targets
-phi_list                - [(bb, pseudo), ...]
+  bb_true()/bb_false()    branch targets
 pos                     - source position, for diagnostics and debug info
-is_volatile             - the access is volatile (see Memory Operations)
+is_volatile/addr_space  - volatile and segment-register access markers
 extra                   - Option<Box<InsnExtra>>, below
 ```
 
@@ -480,7 +479,8 @@ common instructions stay small. Read it through `Instruction::extra()`, which
 answers an all-empty `InsnExtra` when there is none, and write through
 `extra_mut()`, which allocates one:
 
-```
+```text
+phi_list                - [(bb, pseudo), ...] (via `phi_list()`/`phi_list_mut()`)
 func_name               - direct call target; the library function a libm
                           opcode (sqrt, fma, ...) falls back to
 indirect_target         - indirect call target
@@ -502,20 +502,19 @@ lifetime_of             - the local a lifetime.end names
 
 ### BasicBlock
 
-```
+```text
 id: BasicBlockId        - unique ID (.L{n})
 insns: Vec<Instruction> - instruction sequence
-parents/children        - CFG edges: a cache of what the instructions name,
-                          edited only through `cfg.rs`
+parents/children        - CFG edges (`BlockList`, up to 4 inline): a cache of
+                          what the instructions name, edited only via `cfg.rs`
 addr_taken              - reached through `&&label`, by no recorded edge
 ```
 
-Dominator information is deliberately **not** here. It is an analysis result,
-not block content: `dominate::domtree_build(func)` returns a `DomTree` that
-describes the CFG as it was when asked. Storing it on the block -- computed
-once during linearization, never recomputed -- meant inlining and DCE left it
-describing a graph that no longer existed, waiting for the first pass that
-read it.
+Dominator information does not live on `BasicBlock`. Instead, `Function` tracks
+a monotonic `cfg_epoch` bumped by every CFG mutation in `cfg.rs` and caches
+`(cfg_epoch, DomTree)` lazily through `ensure_domtree()` / `cached_domtree()`.
+Debug builds and `C17_VERIFY_IR_EACH=1` cross-check any cached tree against a
+fresh `dominate::domtree_build(func)` in `validate.rs`.
 
 ### Function
 
@@ -634,7 +633,7 @@ module rewrite.
 | File | Purpose |
 |------|---------|
 | `validate.rs` | The IR invariants: single definition; phi arity matching the predecessors; one terminator, at the end of the block; `parents`/`children` matching what the instructions name; branch targets that exist; operand types; every lifetime marker naming a local of its function; and displacements in range. Run at every stage listed above. That every memory access or barrier counts as a side effect is a property of the opcode table, tested over `Opcode::ALL` |
-| `dominate.rs` | Dominator tree by Lengauer–Tarjan (simple form, O(E log V)), and dominance frontiers by Cooper–Harvey–Kennedy, from which each iterated dominance frontier is a worklist. It returns `DomTree` and `DomFrontiers` snapshots rather than writing into the blocks |
+| `dominate.rs` | Dominator tree by Lengauer–Tarjan (simple form, O(E log V)) with dense slot indexing and iterative DFS `tin`/`tout` intervals for O(1) `dominates()`, plus Cooper–Harvey–Kennedy dominance frontiers. Cached lazily on `Function` by `cfg_epoch` and validated against fresh builds in debug/`C17_VERIFY_IR_EACH=1` |
 | `dataflow.rs` | The sparse conditional solver that `sccp` and `vrp` share: seeding, executable-edge marking, the worklists, the step budget, and rewriting what a solution proves. A pass supplies only the lattice and the transfer functions |
 | `range.rs` | A set of W-bit integers as one interval that may wrap, which answers signed and unsigned questions alike, plus its transfer functions. It has no IR types, so it is tested exhaustively at four bits |
 | `constfold.rs` | Evaluates one operation over constants, at the operand's width and the signedness the opcode implies, for integer and floating types. It is the one copy of these rules, shared by `instcombine`, `sccp`, `vrp`, `copyprop` and both back ends |

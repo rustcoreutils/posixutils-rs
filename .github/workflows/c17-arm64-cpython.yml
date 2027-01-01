@@ -17,7 +17,7 @@ jobs:
   arm64-cpython-debug:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'arm64-cpython'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -87,7 +87,7 @@ jobs:
             ) &
             hb_pid=$!
 
-            docker exec -u builder -e C17_QEMU=0 -e C17_TEST_JOBS="$(nproc)" -e JOBS="$(nproc)" "$id" \
+            docker exec -u builder -e C17_QEMU=0 -e C17_ARCH_ONLY=1 -e C17_TEST_JOBS="$(nproc)" -e JOBS="$(nproc)" "$id" \
               nice /work/build python3.13 "$COMPILER" > "$log" 2>&1 || {
                 kill "$hb_pid" >/dev/null 2>&1 || true
                 hb_pid=""

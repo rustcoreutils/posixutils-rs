@@ -17,31 +17,44 @@ jobs:
   arm64-cpython-debug:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'arm64-cpython'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [c17, gcc]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.compiler == 'c17'
       - uses: Swatinem/rust-cache@v2
+        if: matrix.compiler == 'c17'
 
       - name: Host info
         run: |
           uname -a
           nproc
-          rustc --version
           git rev-parse HEAD
+          if command -v rustc >/dev/null; then rustc --version; fi
 
       - name: Build release c17
+        if: matrix.compiler == 'c17'
         run: nice cargo build --locked --release -p posixutils-cc --bin c17
 
-      - name: Run pinned Debian python3.13 on native arm64
+      - name: Run pinned Debian python3.13 (${{ matrix.compiler }}) on native arm64
         env:
+          COMPILER: ${{ matrix.compiler }}
           FULL_PACKAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_package || true }}
         run: |
           set -euo pipefail
           work=$(mktemp -d)
           cp cc/scripts/debian/* "$work/"
           grep '^python3\.13=' cc/scripts/debian/sources > "$work/sources"
-          cp target/release/c17 "$work/compiler"
+          if [[ "$COMPILER" == "c17" ]]; then
+            cp target/release/c17 "$work/compiler"
+          else
+            # /work/tool only invokes /work/compiler when C17_MODE=c17.
+            : > "$work/compiler"
+          fi
           chmod 777 "$work"
 
           image=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
@@ -50,57 +63,88 @@ jobs:
             --security-opt seccomp=unconfined \
             -v "$work:/work" \
             "$image" sleep infinity)
-          trap 'docker stop "$id" >/dev/null 2>&1 || true; sudo rm -rf "$work" || true' EXIT
+          hb_pid=""
+          cleanup() {
+            [[ -n "$hb_pid" ]] && kill "$hb_pid" >/dev/null 2>&1 || true
+            docker stop "$id" >/dev/null 2>&1 || true
+            sudo rm -rf "$work" || true
+          }
+          trap cleanup EXIT
 
           docker exec "$id" nice /work/prepare
           docker exec "$id" env DEBIAN_FRONTEND=noninteractive \
             apt-get -y --no-install-recommends install gdb
 
+          log="$work/python3.13-$COMPILER.log"
           if [[ "$FULL_PACKAGE" == "true" ]]; then
-            docker exec -u builder -e C17_QEMU=0 -e JOBS="$(nproc)" "$id" \
-              nice /work/build python3.13 c17 > "$work/python3.13-c17.log" 2>&1 || {
-                tail -n 120 "$work/python3.13-c17.log"
+            (
+              while sleep 60; do
+                if [[ -f "$log" ]]; then
+                  echo "--- $(date -u +%H:%M:%S) progress ($(wc -l < "$log") lines) ---"
+                  tail -n 3 "$log" || true
+                fi
+              done
+            ) &
+            hb_pid=$!
+
+            docker exec -u builder -e C17_QEMU=0 -e C17_TEST_JOBS="$(nproc)" -e JOBS="$(nproc)" "$id" \
+              nice /work/build python3.13 "$COMPILER" > "$log" 2>&1 || {
+                kill "$hb_pid" >/dev/null 2>&1 || true
+                hb_pid=""
+                tail -n 120 "$log"
                 exit 1
               }
-            echo "=== Package build summary ==="
-            grep -E "Total duration:|== Tests result:|tests OK|tests failed|C compile commands:" \
-              "$work/python3.13-c17.log" || true
+            kill "$hb_pid" >/dev/null 2>&1 || true
+            hb_pid=""
+
+            echo "=== Package build test summary ($COMPILER) ==="
+            grep -E "Total duration:|== Tests result:|tests OK|tests failed|tests skipped|failed again:|C compile commands:" \
+              "$log" || true
+
+            echo "=== Hardening / ELF check ($COMPILER) ==="
+            docker exec -u builder "$id" bash -euo pipefail -c '
+              for bin in /work/python3.13-'"$COMPILER"'/tree/build-static/python /work/python3.13-'"$COMPILER"'/tree/build-debug/python; do
+                echo "--- $bin ---"
+                readelf -Whldn "$bin" | grep -E "Type:|GNU_RELRO|GNU_STACK|BIND_NOW|BTI|AArch64" || true
+                readelf --dyn-syms "$bin" | grep -E "__stack_chk_fail|_chk@" | head -n 5 || true
+              done
+            '
           else
             docker exec -u builder "$id" bash -euo pipefail -c '
               cd /work
-              mkdir -p python3.13-c17/bin
+              mkdir -p "python3.13-'"$COMPILER"'/bin"
               dsc=(src/python3.13_*.dsc)
-              dpkg-source --no-check -x "${dsc[0]}" python3.13-c17/tree
+              dpkg-source --no-check -x "${dsc[0]}" "python3.13-'"$COMPILER"'/tree"
               multi=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
               for cmd in as host gcc cc "$multi-gcc" gcc-14 "$multi-gcc-14" c17; do
-                ln -s /work/tool "python3.13-c17/bin/$cmd"
+                ln -s /work/tool "python3.13-'"$COMPILER"'/bin/$cmd"
               done
-              cd python3.13-c17/tree
-              export PATH=/work/python3.13-c17/bin:$PATH
-              export CC=c17 C17_MODE=c17 C17_HOST_CC=/work/python3.13-c17/bin/host
-              export C17_TRACE=/work/python3.13-c17/tools
+              cd "python3.13-'"$COMPILER"'/tree"
+              export PATH="/work/python3.13-'"$COMPILER"'/bin:$PATH"
+              export CC="'"$COMPILER"'" C17_MODE="'"$COMPILER"'" C17_HOST_CC="/work/python3.13-'"$COMPILER"'/bin/host"
+              export C17_TRACE="/work/python3.13-'"$COMPILER"'/tools"
               export DEB_BUILD_OPTIONS="parallel=$(nproc) nopgo nolto"
               debian/rules stamps/stamp-build-static stamps/stamp-build-debug
             '
           fi
 
-          echo "=== Native arm64 debug GDB pretty-printer suite ==="
+          echo "=== Native arm64 debug GDB pretty-printer suite ($COMPILER) ==="
           docker exec -u builder "$id" bash -euo pipefail -c '
-            cd /work/python3.13-c17/tree/build-debug
+            cd "/work/python3.13-'"$COMPILER"'/tree/build-debug"
             ./python -m test -v -u cpu test_gdb
           '
 
-          echo "=== Native arm64 original-deadline process pool timeout tests ==="
+          echo "=== Native arm64 original-deadline process pool timeout tests ($COMPILER) ==="
           docker exec -u builder "$id" bash -euo pipefail -c '
-            cd /work/python3.13-c17/tree/build-debug
+            cd "/work/python3.13-'"$COMPILER"'/tree/build-debug"
             ./python -m unittest -v \
               test.test_concurrent_futures.test_process_pool.ProcessPoolForkserverProcessPoolExecutorTest.test_map_timeout \
               test.test_concurrent_futures.test_process_pool.ProcessPoolSpawnProcessPoolExecutorTest.test_map_timeout
           '
 
-          echo "=== Native arm64 original-deadline multiprocessing spawn wait test ==="
+          echo "=== Native arm64 original-deadline multiprocessing spawn wait test ($COMPILER) ==="
           docker exec -u builder "$id" bash -euo pipefail -c '
-            cd /work/python3.13-c17/tree/build-debug
+            cd "/work/python3.13-'"$COMPILER"'/tree/build-debug"
             ./python -m unittest -v \
               test.test_multiprocessing_spawn.test_misc.TestWait.test_wait_integer
           '

@@ -430,11 +430,16 @@ int main(void) {
         default: 0);
     if (g != 7) return 6;
 
-    /* VLA prototype + loop exit without stack blowup */
+    /* Runtime VLA in loop (stack reclamation, sizeof, and VLA prototype) */
     int vla_sum = 0;
+    volatile int vn = 3;
     for (int k = 0; k < 64; k++) {
-        int row[3] = {1, 2, 3};
-        vla_sum += sum_row(3, &row);
+        int row[vn];
+        row[0] = 1;
+        row[1] = 2;
+        row[2] = 3;
+        if (sizeof row != (size_t)vn * sizeof(int)) return 14;
+        vla_sum += sum_row(vn, &row);
         if (k == 63) break;
     }
     if (vla_sum != 64 * 6) return 7;
@@ -549,14 +554,40 @@ fn c17_strict_diagnostics_and_macro_redef() {
     ]);
     assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
 
-    // GNU __extension__ suppresses pedantic extension diagnostics (needed for
-    // standard system header macros such as glibc's _Complex_I).
+    // GNU __extension__ suppresses pedantic extension diagnostics across file
+    // scope, struct members, block declarations, for-init, and unary
+    // expressions (needed for system headers such as glibc's _Complex_I),
+    // without leaking suppression past the marked construct.
     let ext_ok = w.write(
         "ext_ok.c",
-        "__extension__ int z[0];\nint f(void) { return __extension__ ({ 1; }) + (int)__extension__ 0b10; }\n",
+        concat!(
+            "__extension__ int z[0];\n",
+            "struct ExtS { int a; __extension__ int tail[0]; };\n",
+            "int f(void) {\n",
+            "    __extension__ int local[0];\n",
+            "    (void)local;\n",
+            "    int acc = 0;\n",
+            "    for (__extension__ int i = 0b0; i < 1; i++) {\n",
+            "        acc += __extension__ ({ 1; }) + (int)__extension__ 0b10;\n",
+            "    }\n",
+            "    return acc;\n",
+            "}\n",
+        ),
     );
     let r = run_c17(&["--strict", "-pedantic-errors", "-fsyntax-only", &s(&ext_ok)]);
     assert!(r.success && r.stderr.is_empty(), "{}", r.stderr);
+
+    let ext_leak = w.write("ext_leak.c", "__extension__ int ok[0];\nint bad[0];\n");
+    let r = run_c17(&[
+        "--strict",
+        "-pedantic-errors",
+        "-fsyntax-only",
+        &s(&ext_leak),
+    ]);
+    assert!(
+        !r.success && !r.stderr.is_empty(),
+        "__extension__ suppression must not leak to following declarations"
+    );
 }
 
 #[cfg(target_os = "linux")]

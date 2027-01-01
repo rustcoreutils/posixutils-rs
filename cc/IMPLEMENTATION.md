@@ -190,9 +190,9 @@ supported per C17 Annex D.
 - **Enumerations (`6.7.2.2`)**: Underlying type is `unsigned int` when no
   enumerator is negative and all fit in 32 bits, `int` when any enumerator
   is negative and all fit in `int`, and 64-bit (`unsigned long`/`long` on
-  Linux, `unsigned long long`/`long long` on macOS) when an enumerator
-  exceeds 32-bit range. `__attribute__((packed))` selects the smallest
-  integer type holding all enumerators.
+  all LP64 targets) when an enumerator exceeds 32-bit range.
+  `__attribute__((packed))` selects the smallest integer type holding all
+  enumerators.
 - **Designated initializer overrides (`6.7.9`)**: Overridden initializer
   expressions are not evaluated at runtime, matching GCC and Clang.
 
@@ -210,11 +210,12 @@ supported per C17 Annex D.
   1. Quoted `#include "file"`: directory of the current source file, then
      `-iquote` directories.
   2. Both quoted and angled `#include <file>`: `-I` directories in
-     command-line order, `-isystem` directories, `c17` bundled compiler
-     headers (`float.h`, `iso646.h`, `limits.h`, `stdalign.h`, `stdarg.h`,
-     `stdatomic.h`, `stdbool.h`, `stddef.h`, `stdint.h`, `stdnoreturn.h`,
-     `tgmath.h`, `complex.h`, and target intrinsics), OS default system
-     directories, and `-idirafter` directories.
+     command-line order, `c17` bundled compiler headers (`float.h`,
+     `iso646.h`, `limits.h`, `stdalign.h`, `stdarg.h`, `stdatomic.h`,
+     `stdbool.h`, `stddef.h`, `stdint.h`, `stdnoreturn.h`, `tgmath.h`,
+     `complex.h`, and target intrinsics), `-isystem` directories, OS
+     default system directories, `-idirafter` directories, and (on Linux
+     host builds) the host GCC private include directory.
 - **Default system include paths** (prefixed by `--sysroot` when set):
   - Linux x86-64: `/usr/local/include`, `/usr/include/x86_64-linux-gnu`,
     `/usr/include`.
@@ -230,11 +231,12 @@ supported per C17 Annex D.
   `#pragma weak`, `#pragma push_macro` / `pop_macro`, `#pragma GCC
   visibility push/pop`, and `#pragma GCC diagnostic` (for warning control).
   Unrecognized pragmas are ignored.
-- **Predefined macros**: Under `--strict`, `c17` defines `__STRICT_ANSI__`
-  and omits unreserved compatibility names (`linux`, `unix`, `typeof`,
-  `asm`). In default mode, Linux defines `linux` and `unix`; macOS defines
-  neither. `__DATE__` and `__TIME__` are always available from the host
-  clock.
+- **Predefined macros and extension keywords**: Under `--strict`, `c17`
+  defines `__STRICT_ANSI__`, omits unreserved compatibility macros (`linux`,
+  `unix`), and disables bare GNU extension keywords (`typeof`, `asm`) so
+  they remain ordinary identifiers. In default mode, Linux defines `linux`
+  and `unix`; macOS defines neither. `__DATE__` and `__TIME__` are always
+  available from the host clock.
 
 ### J.3.12 Library functions
 

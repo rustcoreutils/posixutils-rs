@@ -1,11 +1,12 @@
 # Debian package qualification
 
-Section F uses Debian 13 (trixie) main. The [snapshot](https://snapshot.debian.org/archive/debian/20261225T000000Z/dists/trixie/)
+Debian package qualification uses Debian 13 (trixie) main. The [snapshot](https://snapshot.debian.org/archive/debian/20261225T000000Z/dists/trixie/)
 and [source versions](scripts/debian/sources) fix the inputs. Both
 architectures used a mirror serving the same signed InRelease, SHA-256
 `bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870`.
-The build host was Linux x86-64. All arm64 results here use QEMU user
-emulation and cannot qualify a native release under section G.
+The amd64 and first eight arm64 package builds ran from Linux x86-64
+(using QEMU user emulation for those eight arm64 packages); arm64
+`python3.13` was qualified natively on Linux AArch64.
 
 ## Reproduction
 
@@ -69,7 +70,7 @@ A pass requires a completed binary-package build and review of the
 tests run by the recipe or the supplements below. Counts include normal
 Debian exclusions. They describe this snapshot only.
 
-| Source | amd64 | arm64 (QEMU) | Evidence |
+| Source | amd64 | arm64 | Evidence |
 |---|---|---|---|
 | zlib | Pass | Pass | Three explicit test OK markers |
 | xz-utils | Pass | Pass | Normal 19/19, static 13/18, xzdec 3/18. Remaining tests skipped |
@@ -79,7 +80,7 @@ Debian exclusions. They describe this snapshot only.
 | openssh | Pass | Pass | 742 unit tests on each CPU, compatibility and package checks |
 | nginx | Pass | Pass | Three HTTP 200 responses |
 | postgresql-17 | Pass | Pass | 229 main regressions on each CPU, plus package suites |
-| python3.13 | Pass | Pending | Three variants, two matched shared failures on amd64 |
+| python3.13 | Pass | Pass | Three variants, two matched shared failures on each CPU |
 
 For PostgreSQL on both CPUs each compiler produced 22,001 test lines
 starting with `ok` and the same eight `not ok` lines marked TODO
@@ -101,6 +102,19 @@ launcher while `readelf -n` shows all five in libpython. The freeze
 test in `test_tools` fails to link the same 26 PyInit symbols.
 Only those two shared failures qualify, and only when reproduced with
 GCC on the same architecture.
+
+On native Linux arm64 (`ubuntu-24.04-arm`), both `c17` and `gcc`
+completed binary packaging (`dpkg-buildpackage -B`) with matching ELF
+hardening (`ET_DYN`, `GNU_RELRO`, non-executable `GNU_STACK`, AArch64
+`BTI`/`PAC`, stack checks and fortified libc calls). Both `build-static`
+suites matched identically (`421` test files OK, `42,688` tests run,
+`13` skipped, `1` resource-denied, `0` failures). Native arm64
+`build-debug` completed `440/440` with zero failures, including
+`test.test_gdb.test_pretty_print`,
+`test.test_concurrent_futures.test_process_pool`, and
+`test.test_multiprocessing_spawn.test_misc` at their original deadlines. Native arm64 `build-shared` reproduced the same two
+Debian shared failures (`test_dtrace` and `test_tools`) on both
+compilers.
 
 Compare the staged libz, libevent, xz, sqlite3, curl, ssh, nginx and
 postgres binaries with `readelf -Whldn --dyn-syms`. On amd64 both
@@ -140,9 +154,8 @@ The number of fortified call sites can vary.
   readline argument probe gets a warning with c17 and an error with
   GCC 14. Debian readline defines `_RL_FUNCTION_TYPEDEF`, so both
   builds select the same no-argument hooks in Modules/readline.c.
-  Require the GDB pretty-printer tests here on amd64. Verify them on
-  native arm64 in section G, since QEMU user mode cannot provide
-  native ptrace. Keep the arm64 runtime tests in F.
+  The GDB pretty-printer tests require native ptrace, so both amd64 and
+  arm64 qualify them natively (rather than under QEMU user emulation).
   Debian requests non-PIE via GCC specs. c17 passes the specs to GCC
   with an explicit `-pie`, which takes precedence. Accept this additional
   protection with matching test results and required hardening. The

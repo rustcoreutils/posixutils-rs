@@ -3,7 +3,7 @@
 **Approved at `ba263867`.** See [measurements](optimization-results.md)
 for the baseline and subsequent experiments. The question is how much useful optimized code
 shape a small C compiler can cover at `-O2`. Runtime, compilation cost
-and scaling have separate checks in [section E](TODO.md#e-bound-pathological-behavior).
+and scaling have separate checks in [scaling.md](scaling.md).
 
 | Linux target | Applicable rows | Available weight | Minimum for 80% |
 |---|---:|---:|---:|

@@ -1,8 +1,7 @@
 # C17 conformance inventory
 
 Use this index to choose tests, locate the code responsible for a rule
-and verify evidence for the six areas in the
-[finish plan](TODO.md#a-establish-trustworthy-checks).
+and verify evidence across the six conformance areas below.
 `c17 --strict` enables C17 translation rules, predefined namespace
 isolation and pedantic extension diagnostics (`-pedantic-errors` rejects
 extensions). Plain `c17` preserves GNU/Clang compatibility defaults.

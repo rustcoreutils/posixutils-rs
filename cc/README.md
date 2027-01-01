@@ -21,8 +21,9 @@ Under `--strict`, supported extensions such as zero-length arrays,
 `sizeof(void)`, statement expressions, range designators and binary
 constants produce warnings unless marked with GNU `__extension__`. Add
 `-pedantic-errors` to reject them. System header warnings follow the
-existing suppression rules. See [the diagnostic tests](tests/driver/conformance.rs)
-and [gap regressions](tests/driver/conformance_gaps.rs) for the checked cases.
+existing suppression rules. See
+[the diagnostic tests](tests/driver/conformance.rs) and
+[gap regressions](tests/driver/conformance_gaps.rs) for the checked cases.
 
 ## Build and inspect
 
@@ -122,6 +123,30 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 [fuzzing](scripts/c17_fuzz.sh) and [frames](scripts/c17_frames.sh).
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
+
+### Qualification record
+
+Verified across the three native target platforms and external suites:
+
+- **Native Rust suites (`cargo test --locked --release -p posixutils-cc`)**:
+  - Linux x86-64 (`ubuntu-latest`, `rustc 1.101.0`, `clang 21.1.8`):
+    2,651 lib + 60 bin + 2,405 integration passed (`0` failed), plus full
+    `--features test_matrix` with `C17_VERIFY_IR_EACH=1`.
+  - Linux AArch64 (`ubuntu-24.04-arm`, `rustc 1.101.0`, `clang 18.1.3`):
+    2,650 lib + 60 bin + 2,320 integration passed (`0` failed).
+  - Apple Silicon macOS (`macos-latest`, `Xcode 26.6`, Apple `clang 21.0.0`):
+    2,650 lib + 60 bin + 2,227 integration passed (`0` failed).
+- **GCC torture baselines**: x86-64 `7,491 / 7,702` passed (`211` skipped,
+  `0` failures) and AArch64 `7,482 / 7,702` passed (`220` skipped, `0`
+  failures).
+- **Differential fuzzing (`c17_fuzz.sh`)**: `25/25` seeds (`1..=25`)
+  matched GCC and Clang.
+- **Optimization & scaling**: `172/214` (80.4%) on x86-64 and `176/217`
+  (81.1%) on AArch64; all seven `growth.py` shapes scale linearly up to
+  `n = 2048` with `0` optimizer caps.
+- **Debian working set & clean install**: all 18/18 amd64 and arm64
+  package combinations passed ([debian.md](debian.md)); `c17_behavior.sh`
+  (8/8 captures) and clean-install `c17_generators.sh` passed.
 
 ### Debian compatibility
 

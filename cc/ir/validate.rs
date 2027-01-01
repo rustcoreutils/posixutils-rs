@@ -130,12 +130,13 @@
 //
 // The validator runs always, in every build, through [`verify`]: after
 // linearization, TLS expansion, optimization, target mapping, and lowering.
-// the instructions, checking each where it stands, plus what can only be
-// answered once the walk is done: a pseudo defined twice, the parent lists,
-// and the `PhiSource` behind each phi operand. A structural error it catches
-// is a miscompile it would otherwise have shipped -- `cargo test --release`,
-// the torture harness and a released `c17` all run without debug assertions,
-// which is where it used to live, so it ran in none of them.
+// It is one walk over the instructions, checking each where it stands, plus
+// what can only be answered once the walk is done: a pseudo defined twice,
+// the parent lists, and the `PhiSource` behind each phi operand. A structural
+// error it catches is a miscompile it would otherwise have shipped --
+// `cargo test --release`, the torture harness and a released `c17` all run
+// without debug assertions, which is where it used to live, so it ran in none
+// of them.
 
 use super::dominate::domtree_build;
 use super::{BasicBlock, BasicBlockId, Function, Instruction, IrForm, Module, Opcode, PseudoId};

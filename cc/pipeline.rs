@@ -350,11 +350,13 @@ pub fn compile_tokens(
     observer.stage("post-tls", &module, &types, None);
     ir::validate::verify(&module, ir::validate::Stage::Ssa, "tls expansion");
 
-    // Optimize IR. Called even at -O0, where the only pass that does anything
-    // is inlining of `__attribute__((always_inline))` functions, which gcc
-    // honours with optimization off. `__int128`, libm, binary128, and
-    // `_Float16` stay as ordinary SSA opcodes through optimization so constant
-    // folding, instcombine, SCCP, and VRP can simplify them.
+    // Optimize IR. Called even at -O0, where it runs `always_inline`
+    // inlining, small constant `memcpy`/`memset`/`memmove` expansion,
+    // unoptimized `__builtin_dynamic_object_size` folding, asm immediate and
+    // pinned-register resolution, and post-opt diagnostics. `__int128`, libm,
+    // binary128, and `_Float16` stay as ordinary SSA opcodes through
+    // optimization so constant folding, instcombine, SCCP, and VRP can
+    // simplify them.
     let report = opt::optimize_module(&mut module, &types, opts.optimization, target);
 
     ir::validate::verify(&module, ir::validate::Stage::Ssa, "optimization");

@@ -844,9 +844,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary_expr_inner(&mut self) -> ParseResult<Expr> {
-        // GNU `__extension__ cast-expression`: the operand, unchanged. Casts
-        // are parsed here too, so what follows is this expression.
-        self.skip_gnu_extension();
+        // GNU `__extension__ cast-expression`: suppress pedantic extension
+        // diagnostics over the operand (e.g. glibc's `(__extension__ 1.0iF)`).
+        if self.skip_gnu_extension() {
+            return self.with_gnu_extension(true, Self::parse_unary_expr);
+        }
 
         // Check for prefix operators
         if self.is_special_token(SpecialToken::Increment) {

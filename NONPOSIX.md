@@ -117,13 +117,18 @@ utility below:
 
 ### c17
 
-The compiler accepts GCC and Clang extensions for existing source trees.
-Some defaults interfere with conforming C, including ordinary predefined
-identifiers and disabled trigraph translation. See the [compiler audit](cc/audit.md)
-for examples and the [finish plan](cc/TODO.md) for proposed changes.
+The compiler accepts GCC and Clang extensions by default for existing source
+trees. Pass `--strict` for strict C17 translation rules, predefined namespace
+isolation, and pedantic extension diagnostics (`-pedantic-errors` rejects
+extensions unless marked with `__extension__`). See
+[implementation-defined behavior](cc/IMPLEMENTATION.md) for Annex J.3 choices
+and [conformance inventory](cc/conformance.md) for clause coverage.
 
 Options beyond the POSIX set (`-B -c -D -E -G -g -I -L -l -O -o -R -s -U`):
 
+ * `--strict` — enable strict C17 translation rules (including trigraphs),
+   predefined namespace isolation (`__STRICT_ANSI__`), and pedantic extension
+   diagnostics.
  * `-S` — emit assembly.
  * `-v` / `--verbose`, `--stats`, `--pedantic`, `-W <warning>`.
  * `--nostdinc`, `--nobuiltininc`, `--fno-builtin`, `--fno-unwind-tables`.

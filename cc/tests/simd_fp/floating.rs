@@ -1727,9 +1727,8 @@ int main(void) {
 /// executable *should* keep Local Exec, since it still resolves its own
 /// thread-locals at link time. gcc draws the line in the same place.
 ///
-/// gcc goes further and uses General Dynamic here; Initial Exec is the
-/// strongest model c17 has, and is correct for a shared object loaded at
-/// startup. See `cc/TODO.md` for what General Dynamic still needs.
+/// gcc uses General Dynamic here; c17 emits TLSDESC (`@TLSDESC` / `@TLSCALL`),
+/// which serves shared libraries loaded via `dlopen` as well as startup.
 #[test]
 fn codegen_fpic_selects_a_position_independent_tls_model() {
     let src = r#"

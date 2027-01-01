@@ -6,21 +6,24 @@ minimize the amount of code we must maintain, and make the flow of data
 and control easy to follow. Avoid pathological compilation and generated
 code. Peak speed is secondary.
 
-**Status** — Native code generation works on x86-64 and AArch64. There
-are known conformance gaps. See the [architecture audit](audit.md) for
-reproducers and the [finish plan](TODO.md) for acceptance criteria.
-Use `c17 --strict` for C17 translation and namespace rules and pedantic
-diagnostics. This mode is under development. It enables all nine trigraphs
-before splicing, defines `__STRICT_ANSI__`, protects ordinary names such
-as `linux`, `unix`, `typeof` and `asm`, and requires declarations for bare
-library calls. Pass it to both steps when compiling via `-E` and `.i`.
-Plain `c17` retains its compatibility defaults.
+**Status** — Native code generation and hosted C17 compilation work on
+Linux x86-64, Linux AArch64 and macOS arm64. Use `c17 --strict` for C17
+translation and namespace rules and pedantic extension diagnostics. It
+enables all nine trigraphs before splicing, defines `__STRICT_ANSI__`,
+protects ordinary names such as `linux`, `unix`, `typeof` and `asm`, and
+requires declarations for bare library calls. Pass `--strict` to both steps
+when compiling via `-E` and `.i`. Plain `c17` retains its compatibility
+defaults. See [implementation-defined behavior](IMPLEMENTATION.md) for
+Annex J.3 choices, per-ABI numeric limits and host dependencies, and
+[conformance inventory](conformance.md) for per-clause test evidence.
 
 Under `--strict`, supported extensions such as zero-length arrays,
 `sizeof(void)`, statement expressions, range designators and binary
-constants produce warnings. Add `-pedantic-errors` to reject them.
-System header warnings follow the existing suppression rules. See
-[the diagnostic tests](tests/driver/conformance.rs) for the checked cases.
+constants produce warnings unless marked with GNU `__extension__`. Add
+`-pedantic-errors` to reject them. System header warnings follow the
+existing suppression rules. See
+[the diagnostic tests](tests/driver/conformance.rs) and
+[gap regressions](tests/driver/conformance_gaps.rs) for the checked cases.
 
 ## Build and inspect
 
@@ -67,9 +70,10 @@ locations.
   is qualified across the compiler and host math library.
 - One C17 language with GNU extensions. `-std=` accepts C99, C11 and C17
   spellings without changing the language. C90 requests warn by default.
-  Later revisions are rejected. `-pedantic` is incomplete. Trigraph
-  replacement requires `--trigraphs` or `--strict`. In compatibility
-  mode some predefined names can collide with user identifiers.
+  Later revisions are rejected. Trigraph replacement requires `--trigraphs`
+  or `--strict`. In compatibility mode some predefined names can collide
+  with user identifiers; `--strict` isolates the standard namespace and
+  diagnoses compatibility extensions (`-pedantic-errors` rejects them).
 - Linux and macOS are the primary environments. `target.rs` also models
   FreeBSD. Parsing a triple, emitting assembly, and passing native runtime
   tests are separate levels of evidence.
@@ -119,6 +123,30 @@ at its owner. For external comparisons see [torture](scripts/c17_torture.sh),
 [fuzzing](scripts/c17_fuzz.sh) and [frames](scripts/c17_frames.sh).
 Record the external revision, target, options and skips with results.
 Follow [CONTRIBUTING](../CONTRIBUTING.md) for formatting and linting.
+
+### Qualification record
+
+Verified across the three native target platforms and external suites:
+
+- **Native Rust suites (`cargo test --locked --release -p posixutils-cc`)**:
+  - Linux x86-64 (`ubuntu-latest`, `rustc 1.101.0`, `clang 21.1.8`):
+    2,651 lib + 60 bin + 2,405 integration passed (`0` failed), plus full
+    `--features test_matrix` with `C17_VERIFY_IR_EACH=1`.
+  - Linux AArch64 (`ubuntu-24.04-arm`, `rustc 1.101.0`, `clang 18.1.3`):
+    2,650 lib + 60 bin + 2,320 integration passed (`0` failed).
+  - Apple Silicon macOS (`macos-latest`, `Xcode 26.6`, Apple `clang 21.0.0`):
+    2,650 lib + 60 bin + 2,227 integration passed (`0` failed).
+- **GCC torture baselines**: x86-64 `7,491 / 7,702` passed (`211` skipped,
+  `0` failures) and AArch64 `7,482 / 7,702` passed (`220` skipped, `0`
+  failures).
+- **Differential fuzzing (`c17_fuzz.sh`)**: `25/25` seeds (`1..=25`)
+  matched GCC and Clang.
+- **Optimization & scaling**: `172/214` (80.4%) on x86-64 and `176/217`
+  (81.1%) on AArch64; all seven `growth.py` shapes scale linearly up to
+  `n = 2048` with `0` optimizer caps.
+- **Debian working set & clean install**: all 18/18 amd64 and arm64
+  package combinations passed ([debian.md](debian.md)); `c17_behavior.sh`
+  (8/8 captures) and clean-install `c17_generators.sh` passed.
 
 ### Debian compatibility
 

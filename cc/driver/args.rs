@@ -406,7 +406,7 @@ pub struct Args {
     #[arg(short = 's', help = gettext("Strip symbol table and relocation information"))]
     pub strip: bool,
 
-    #[arg(long, help = gettext("Enable C17 translation rules, namespace and diagnostics"))]
+    #[arg(long, help = gettext("Enable strict C17 translation rules, namespace isolation, and pedantic diagnostics"))]
     pub strict: bool,
 
     /// Enable translation phase 1 trigraph replacement.
@@ -416,10 +416,11 @@ pub struct Args {
     #[arg(long = "trigraphs", help = gettext("Enable trigraph replacement (C17 5.2.1.1)"))]
     pub trigraphs: bool,
 
+    // Internal policy lives in `diag::permissive`.
     /// Accept implicit `int` and implicit function declarations as warnings.
     ///
     /// Both were removed by C99 and are errors here by default. This does not
-    /// select a dialect -- see `diag::permissive`.
+    /// select an older language dialect.
     #[arg(long = "fpermissive", help = gettext("Accept pre-C99 implicit int and implicit function declarations"))]
     pub fpermissive: bool,
 

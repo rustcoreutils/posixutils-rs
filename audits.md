@@ -271,10 +271,9 @@ coverage while asserting nothing.
 
 Crates with open items today:
 
-- [`cc/audit.md`](cc/audit.md) — `c17` and its [finish plan](cc/TODO.md)
 - [`cron/audit.md`](cron/audit.md) — `crontab`, `at`, `batch`, `crond`
 
-Audited with nothing open, so no file: `awk`, `calc`, `datetime`, `dev`,
+Audited with nothing open, so no file: `awk`, `calc`, `cc`, `datetime`, `dev`,
 `display`, `editors`, `file`, `fs`, `i18n`, `m4`, `mailx`, `make`, `man`,
 `misc`, `pathnames`, `pax`, `print`, `process`, `sccs`, `screen`, `sh`, `sys`,
 `text`, `tree`, `users`, `uucp`, `xform`.
@@ -283,11 +282,10 @@ Five crates joined that list on 2026-09-12, as their last open items closed:
 `dev` (`#A7`), `make` (`#88`, `#89`), `sys` (the `ps` and `who` coverage gaps),
 `calc` (`#B13`, `#B14`) and `sh` (`#57`). `tree` joined on 2026-09-13, when its
 one remaining row — a `du -x` coverage gap — turned out to rest on a false
-premise and was closed with a test rather than deferred again.
-
-The earlier `cc` audit closed with `#C164` on 2026-09-17. The subsequent
-[compiler review](cc/audit.md) reopened conformance work, including the
-previous decision on trigraph defaults (`#C55`).
+premise and was closed with a test rather than deferred again. `cc` joined on
+2027-01-01 after closing all remaining conformance, documentation, and Debian
+qualification items (`git log --follow -- cc/audit.md` and
+`git log --follow -- cc/TODO.md` retain the prior punch list).
 
 Three of those closures were decisions rather than code, and each is recorded
 in the commit that closed it so it is not re-raised: `make`'s `#86` (GNU `::`

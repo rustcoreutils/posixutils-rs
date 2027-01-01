@@ -283,21 +283,23 @@ impl Parser<'_> {
         self.symbols.enter_scope();
 
         // Parse init (can be declaration or expression)
-        self.skip_gnu_extension();
-        let init = if self.is_special(b';') {
-            self.advance();
-            None
-        } else if self.is_declaration_start() {
-            // C99: declaration in for-init, bind to for-scope
-            // Note: storage class specifiers (static, extern) are forbidden here
-            let decl = self.parse_for_init_declaration_and_bind()?;
-            // Declaration already consumed the semicolon
-            Some(ForInit::Declaration(decl))
-        } else {
-            let expr = self.parse_expression()?;
-            self.expect_special(b';')?;
-            Some(ForInit::Expression(expr))
-        };
+        let ext = self.skip_gnu_extension();
+        let init = self.with_gnu_extension(ext, |p| {
+            if p.is_special(b';') {
+                p.advance();
+                Ok(None)
+            } else if p.is_declaration_start() {
+                // C99: declaration in for-init, bind to for-scope
+                // Note: storage class specifiers (static, extern) are forbidden here
+                let decl = p.parse_for_init_declaration_and_bind()?;
+                // Declaration already consumed the semicolon
+                Ok(Some(ForInit::Declaration(decl)))
+            } else {
+                let expr = p.parse_expression()?;
+                p.expect_special(b';')?;
+                Ok(Some(ForInit::Expression(expr)))
+            }
+        })?;
 
         // Parse condition
         let cond = if self.is_special(b';') {
@@ -499,7 +501,10 @@ impl Parser<'_> {
                 self.pos = at;
             }
             if self.at_block_declaration() {
-                let decl = self.parse_declaration_and_bind()?;
+                let decl = self.with_gnu_extension(
+                    last_extension.is_some(),
+                    Self::parse_declaration_and_bind,
+                )?;
                 items.push(BlockItem::Declaration(decl));
                 continue;
             }

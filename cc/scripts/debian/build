@@ -29,8 +29,17 @@ case "$package:$multi" in
     zlib:x86_64-linux-gnu) export DEB_BUILD_PROFILES=nobiarch ;;
     python3.13:*)
         DEB_BUILD_OPTIONS+=" nopgo nolto"
+        if [[ ${C17_PYTHON_SUITE:-} == package ]]; then
+            DEB_BUILD_OPTIONS+=" nocheck"
+        elif [[ -n ${C17_PYTHON_SUITE:-} ]]; then
+            [[ $C17_PYTHON_SUITE == debug || $C17_PYTHON_SUITE == static || $C17_PYTHON_SUITE == shared ]]
+            sed -i "/^command = sys.argv\[2\]$/a\\
+if os.path.basename(os.getcwd()) != \"build-$C17_PYTHON_SUITE\":\\
+    open(filename, \"w\").close()\\
+    sys.exit(0)" debian/script.py
+        fi
         if [[ ${C17_TEST_JOBS:-0} -gt 1 ]]; then
-            # Parallelize all three native test suites; flags and deadlines stay unchanged.
+            # Parallelize native test suites; flags and deadlines stay unchanged.
             sed -i "/^command = sys.argv\[2\]$/a\\
 command = command.replace(\"-j 1 \", \"-j $C17_TEST_JOBS \", 1)" debian/script.py
         elif [[ $multi == aarch64-linux-gnu && ${C17_QEMU:-0} == 1 ]]; then
@@ -45,7 +54,17 @@ dpkg_flag=-b
 if [[ ${C17_ARCH_ONLY:-0} == 1 ]]; then
     dpkg_flag=-B
 fi
-dpkg-buildpackage "$dpkg_flag" -us -uc
+if [[ $package == python3.13 && ${C17_PYTHON_SUITE:-} =~ ^(debug|static|shared)$ ]]; then
+    stamps=(stamps/stamp-build-static)
+    if [[ $C17_PYTHON_SUITE != static ]]; then
+        stamps+=("stamps/stamp-build-$C17_PYTHON_SUITE")
+    fi
+    debian/rules "${stamps[@]}"
+    mkdir -p build-debug build-static build-shared
+    debian/rules stamps/stamp-check
+else
+    dpkg-buildpackage "$dpkg_flag" -us -uc
+fi
 if [[ $package == sqlite3 ]]; then
     # Debian builds without amalgamation. fts3_term.c appears in
     # both lists, causing duplicate definitions even with GCC.
